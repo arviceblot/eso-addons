@@ -23,7 +23,8 @@ const HM_DATA_ADDON_ID: i64 = 3034;
 pub struct Settings {
     // opened_file: Option<PathBuf>,
     addon_dir_dialog: PromisedValue<Option<String>>,
-    clear_addons: Option<PromisedValue<()>>,
+    folder_update: Option<PromisedValue<()>>,
+    pending_addon_path: Option<PathBuf>,
 
     // Minion import: scan -> select -> import
     minion_dialog: PromisedValue<Option<String>>,
@@ -58,21 +59,38 @@ impl Settings {
             self.addon_dir_dialog.handle();
             let value = self.addon_dir_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
-                service.config.addon_dir = PathBuf::from(path);
-                service.save_config();
-                // unmanage all installed addons
-                let mut promise = PromisedValue::<()>::default();
-                promise.set(service.clear_installed());
-                self.clear_addons = Some(promise);
+                // Point the active folder at the chosen path; config is
+                // updated once the database write succeeds.
+                let pending = PathBuf::from(path);
+                self.pending_addon_path = Some(pending.clone());
+                let update = self
+                    .folder_update
+                    .get_or_insert_with(PromisedValue::default);
+                update.set(service.update_active_folder_path(pending));
             }
         }
 
-        if let Some(clear_addons) = self.clear_addons.as_mut() {
-            clear_addons.poll_recording(service, "Clearing installed addons");
-            if clear_addons.is_ready() {
-                self.clear_addons = None;
-                response.response_type = AddonResponseType::AddonsChanged;
+        // Once the folder registry is updated, refresh the addon views.
+        let update_failed = self
+            .folder_update
+            .as_mut()
+            .and_then(|update| update.poll_recording(service, "Updating addon folder"))
+            .is_some();
+        if update_failed {
+            self.folder_update = None;
+            self.pending_addon_path = None;
+        }
+        if self
+            .folder_update
+            .as_ref()
+            .is_some_and(|update| update.is_ready())
+        {
+            self.folder_update = None;
+            if let Some(path) = self.pending_addon_path.take() {
+                service.config.addon_dir = path;
+                service.save_config();
             }
+            response.response_type = AddonResponseType::AddonsChanged;
         }
 
         // poll minion scan (auto-discovery)
@@ -239,7 +257,7 @@ impl View for Settings {
 
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                let addon_path = service.get_addon_dir();
+                let addon_path = service.get_active_addon_dir_sync();
                 if self.addon_dir_dialog.is_polling() {
                     // disabled button
                     ui.add_enabled(false, Button::new(RichText::new("🗁 Browse...").heading()));
@@ -257,7 +275,7 @@ impl View for Settings {
                     self.addon_dir_dialog.set(promise);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(service.get_addon_dir().to_string_lossy());
+                    ui.label(service.get_active_addon_dir_sync().to_string_lossy());
                 });
             });
             ui.add_space(5.0);

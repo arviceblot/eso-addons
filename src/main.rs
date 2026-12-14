@@ -136,7 +136,6 @@ struct EamApp {
     add_folder_result: PromisedValue<i64>,
     set_default_folder: PromisedValue<()>,
     remove_folder: PromisedValue<()>,
-    remove_folder_error: Option<String>,
     folder_to_remove: Option<i64>,
 }
 
@@ -203,7 +202,6 @@ impl EamApp {
             add_folder_result: PromisedValue::default(),
             set_default_folder: PromisedValue::default(),
             remove_folder: PromisedValue::default(),
-            remove_folder_error: None,
             folder_to_remove: None,
         };
         if app.service.config.update_on_launch {
@@ -510,6 +508,14 @@ impl EamApp {
             .poll_recording(&self.service, "Removing addon folder");
         if self.remove_folder.is_ready() {
             self.remove_folder.handle();
+            // Drop a stale config reference to the removed folder so the
+            // default takes over immediately.
+            if let Some(id) = self.folder_to_remove.take()
+                && self.service.config.active_addon_folder_id == Some(id)
+            {
+                self.service.config.active_addon_folder_id = None;
+                self.service.save_config();
+            }
             self.handle_folder_operation_result();
         }
     }
@@ -739,18 +745,23 @@ impl eframe::App for EamApp {
                             ui.label(RichText::new("📁 Folder").strong());
                         });
 
-                        // Determine active folder
-                        let active_folder_id = self.service.config.active_addon_folder_id;
+                        // Resolve the active folder: config override when it
+                        // still exists, otherwise the DB default.
                         let default_folder = folders.iter().find(|f| f.is_default == 1);
-                        let active = if let Some(id) = active_folder_id {
-                            folders.iter().find(|f| f.id == id)
-                        } else {
-                            default_folder
-                        };
+                        let active = self
+                            .service
+                            .config
+                            .active_addon_folder_id
+                            .and_then(|id| folders.iter().find(|f| f.id == id))
+                            .or(default_folder);
+
+                        // Applied after the folder borrow ends, since
+                        // handle_addons_changed needs &mut self.
+                        let mut pending_active: Option<(i64, String)> = None;
 
                         if let Some(current) = active {
                             let display_label = if current.is_default == 1 {
-                                format!("{}/{}", current.label, "Default")
+                                format!("{} (Default)", current.label)
                             } else {
                                 current.label.clone()
                             };
@@ -765,11 +776,7 @@ impl eframe::App for EamApp {
                                         } else {
                                             folder.label.clone()
                                         };
-                                        let is_active = if let Some(id) = active_folder_id {
-                                            id == folder.id
-                                        } else {
-                                            folder.is_default == 1
-                                        };
+                                        let is_active = folder.id == current.id;
                                         let mut dummy = is_active;
                                         if ui
                                             .selectable_value(&mut dummy, is_active, folder_label)
@@ -780,39 +787,49 @@ impl eframe::App for EamApp {
                                     }
                                 });
 
-                            // Handle folder selection outside closure to avoid borrow conflicts
-                            if let Some(clicked_id) = clicked_folder_id {
-                                self.set_default_folder
-                                    .set(self.service.set_default_addon_folder(clicked_id));
+                            // Switch the active folder for this session.
+                            if let Some(clicked_id) = clicked_folder_id
+                                && let Some(folder) = folders.iter().find(|f| f.id == clicked_id)
+                            {
+                                pending_active = Some((clicked_id, folder.path.clone()));
                             }
 
-                            // Remove folder button (only for non-default folders)
-                            if current.is_default != 1 {
-                                ui.add_space(3.0);
-                                if ui
-                                    .small_button(RichText::new("🗑 Remove Folder").small())
-                                    .clicked()
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                // Promote to default (only for non-default folders)
+                                if current.is_default != 1
+                                    && ui
+                                        .small_button(RichText::new("☆ Set Default").small())
+                                        .clicked()
                                 {
-                                    self.remove_folder_error = None;
+                                    self.set_default_folder
+                                        .set(self.service.set_default_addon_folder(current.id));
+                                }
+
+                                // Remove folder (only for non-default folders)
+                                if current.is_default != 1
+                                    && ui
+                                        .small_button(RichText::new("🗑 Remove Folder").small())
+                                        .clicked()
+                                {
                                     self.folder_to_remove = Some(current.id);
                                     self.remove_folder
                                         .set(self.service.remove_addon_folder(current.id));
                                 }
-                                if let Some(ref err) = self.remove_folder_error {
-                                    ui.label(
-                                        RichText::new(err.clone())
-                                            .color(egui::Color32::RED)
-                                            .small(),
-                                    );
-                                }
-                            }
+                            });
+                        }
+
+                        if let Some((id, path)) = pending_active {
+                            self.service.set_cached_active_dir(Some(PathBuf::from(path)));
+                            self.service.set_active_addon_folder(id);
+                            self.handle_addons_changed();
+                        }
 
                             // Add folder: button or inline form
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
                                 if !self.add_folder_expanded {
                                     if ui.small_button("➕ Add Folder").clicked() {
-                                        self.remove_folder_error = None;
                                         self.add_folder_expanded = true;
                                         self.add_folder_label_input.clear();
                                         self.add_folder_path = None;
@@ -903,7 +920,6 @@ impl eframe::App for EamApp {
                                 }
                             });
                         }
-                    }
 
                     ui.separator();
 

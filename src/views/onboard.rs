@@ -12,6 +12,9 @@ use super::ui_helpers::{AddonResponse, PromisedValue};
 #[derive(Default)]
 pub struct Onboard {
     addon_dir_dialog: PromisedValue<Option<String>>,
+    folder_update: PromisedValue<()>,
+    pending_path: Option<PathBuf>,
+    folder_error: Option<String>,
     addon_dir_set: bool,
     setup_done: bool,
 }
@@ -24,12 +27,37 @@ impl Onboard {
             self.addon_dir_dialog.handle();
             let value = self.addon_dir_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
-                service.config.addon_dir = PathBuf::from(path);
-                service.save_config();
-                self.addon_dir_set = true;
+                // Update the active folder row; config is updated once the
+                // database write succeeds.
+                self.addon_dir_set = false;
+                self.folder_error = None;
+                self.pending_path = Some(PathBuf::from(path));
+                if let Some(pending) = self.pending_path.clone() {
+                    self.folder_update
+                        .set(service.update_active_folder_path(pending));
+                }
             } else {
                 self.addon_dir_set = false;
             }
+        }
+
+        // poll folder registry update
+        if let Some(err) = self
+            .folder_update
+            .poll_recording(service, "Updating addon folder")
+        {
+            self.folder_error = Some(err);
+            self.addon_dir_set = false;
+        }
+        if self.folder_update.is_ready() {
+            self.folder_update.handle();
+            if let Some(path) = self.pending_path.take() {
+                service.config.addon_dir = path.clone();
+                service.save_config();
+                service.set_cached_active_dir(Some(path));
+            }
+            self.folder_error = None;
+            self.addon_dir_set = true;
         }
     }
     pub fn is_setup_done(&self) -> bool {
@@ -99,14 +127,14 @@ impl View for Onboard {
         }
         ui.add_space(5.0);
         ui.label(
-            service
-                .config
-                .addon_dir
-                .clone()
-                .into_os_string()
-                .to_str()
-                .unwrap(),
+            self.pending_path
+                .as_ref()
+                .unwrap_or(&service.config.addon_dir)
+                .to_string_lossy(),
         );
+        if let Some(err) = &self.folder_error {
+            ui.label(RichText::new(err).color(egui::Color32::RED).small());
+        }
 
         response
     }

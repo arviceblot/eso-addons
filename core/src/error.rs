@@ -173,6 +173,9 @@ pub enum Error {
     #[snafu(display("Addon folder with ID {} not found", id))]
     AddonFolderNotFound { id: i64 },
 
+    #[snafu(display("No addon folder is configured"))]
+    AddonFolderNotConfigured,
+
     #[snafu(display("Addon folder with path '{}' already exists", path))]
     AddonFolderAlreadyExists { path: String },
 

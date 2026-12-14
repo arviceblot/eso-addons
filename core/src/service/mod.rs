@@ -35,7 +35,7 @@ use migration::{Condition, Migrator, MigratorTrait};
 use futures::StreamExt;
 use lazy_async_promise::ImmediateValuePromise;
 use md5::{Digest, Md5};
-use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectOptions, ConnectionTrait,
     DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, IntoActiveModel, JoinType,
@@ -80,6 +80,12 @@ pub struct AddonService {
     pub db: DatabaseConnection,
     pub errors: Arc<Mutex<Vec<ErrorRecord>>>,
     pub git_available: bool,
+    /// Last resolved active addon directory. Shared across clones so UI code
+    /// can read it without hitting the database every frame.
+    active_dir_cache: Arc<Mutex<Option<PathBuf>>>,
+    /// Cached addon folder list, shared across clones and invalidated on
+    /// every folder mutation.
+    folder_cache: Arc<Mutex<Option<Vec<AddonFolders::Model>>>>,
 }
 impl AddonService {
     pub async fn new() -> Self {
@@ -113,17 +119,32 @@ impl AddonService {
         let db = sea_orm::Database::connect(opt).await.unwrap();
         Migrator::up(&db, None).await.unwrap();
 
-        let service = Self {
+        let mut service = Self {
             api: client,
             config,
             db,
             errors: Arc::new(Mutex::new(Vec::new())),
             git_available: git::is_available(),
+            active_dir_cache: Arc::new(Mutex::new(None)),
+            folder_cache: Arc::new(Mutex::new(None)),
         };
 
         // Ensure addon_folders table is seeded (no-op if migration already handled it)
         if let Err(e) = service.init_default_folder().await {
             warn!("Failed to init default addon folder: {e}");
+        }
+
+        // Drop a persisted active folder reference that no longer exists.
+        if let Some(id) = service.config.active_addon_folder_id
+            && AddonFolders::Entity::find_by_id(id)
+                .one(&service.db)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            warn!("Configured active addon folder {id} no longer exists; clearing it");
+            service.clear_active_folder();
         }
 
         // Validate the active addon folder path exists on disk.
@@ -189,7 +210,10 @@ impl AddonService {
             .await
             .context(error::DbGetSnafu)?;
         let entry = entry.context(error::AddonNotFoundSnafu { id: addon_id })?;
-        let installed_entry = InstalledAddon::Entity::find_by_id(addon_id)
+        let folder_id = self.active_folder_id_required().await?;
+        let installed_entry = InstalledAddon::Entity::find()
+            .filter(InstalledAddon::Column::AddonId.eq(addon_id))
+            .filter(InstalledAddon::Column::AddonFolderId.eq(folder_id))
             .one(&self.db)
             .await
             .context(error::DbGetSnafu)?;
@@ -217,17 +241,20 @@ impl AddonService {
             addon_id: ActiveValue::Set(addon_id),
             version: ActiveValue::Set(entry.version.to_string()),
             date: ActiveValue::Set(entry.date.to_string()),
-            addon_folder_id: ActiveValue::Set(None),
+            addon_folder_id: ActiveValue::Set(folder_id),
         };
 
         let result = InstalledAddon::Entity::insert(installed_entry)
             .on_conflict(
-                OnConflict::column(InstalledAddon::Column::AddonId)
-                    .update_columns([
-                        InstalledAddon::Column::Date,
-                        InstalledAddon::Column::Version,
-                    ])
-                    .to_owned(),
+                OnConflict::columns([
+                    InstalledAddon::Column::AddonId,
+                    InstalledAddon::Column::AddonFolderId,
+                ])
+                .update_columns([
+                    InstalledAddon::Column::Date,
+                    InstalledAddon::Column::Version,
+                ])
+                .to_owned(),
             )
             .exec(&self.db)
             .await;
@@ -598,8 +625,12 @@ impl AddonService {
                 warn!("Not a valid addon ID!");
                 return Ok(());
             };
-            let Some(installed_addon) = addon
-                .find_related(InstalledAddon::Entity)
+            let Some(installed_addon) = InstalledAddon::Entity::find()
+                .filter(InstalledAddon::Column::AddonId.eq(addon_id))
+                .filter(
+                    InstalledAddon::Column::AddonFolderId
+                        .eq(service.active_folder_id_required().await?),
+                )
                 .one(&service.db)
                 .await
                 .context(error::DbGetSnafu)?
@@ -655,9 +686,9 @@ impl AddonService {
     }
 
     pub fn search(&self, search_string: String) -> ImmediateValuePromise<Vec<AddonShowDetails>> {
-        // let mut results = vec![];
-        let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
+            let folder_id = service.active_folder_id_required().await?;
             let addons = DbAddon::Entity::find()
                 .column_as(InstalledAddon::Column::Version, "installed_version")
                 .column_as(InstalledAddon::Column::AddonId.is_not_null(), "installed")
@@ -668,11 +699,11 @@ impl AddonService {
                 .column_as(Expr::value("NULL"), "game_compat_name")
                 .column_as(Category::Column::Icon, "category_icon")
                 .inner_join(Category::Entity)
-                .left_join(InstalledAddon::Entity)
+                .join(JoinType::LeftJoin, installed_addon_join(folder_id))
                 .filter(DbAddon::Column::Name.like(format!("%{search_string}%").as_str()))
                 .order_by_desc(DbAddon::Column::Date)
                 .into_model::<AddonShowDetails>()
-                .all(&db)
+                .all(&service.db)
                 .await
                 .context(error::DbGetSnafu)?;
             Ok(addons)
@@ -693,7 +724,8 @@ impl AddonService {
         let service = self.clone();
         ImmediateValuePromise::new(async move {
             let addon_dir = service.get_active_addon_dir().await?;
-            fetch_installed_esoui_addons(&service.db, &addon_dir)
+            let folder_id = service.active_folder_id_required().await?;
+            fetch_installed_esoui_addons(&service.db, &addon_dir, folder_id)
                 .await
                 .map_err(Into::into)
         })
@@ -1091,6 +1123,7 @@ impl AddonService {
 
             // get the details we need
             info!("Loading addon details for id: {addon_id}");
+            let folder_id = service.active_folder_id_required().await?;
             let result = DbAddon::Entity::find_by_id(addon_id)
                 .column_as(InstalledAddon::Column::AddonId.is_not_null(), "installed")
                 .column_as(InstalledAddon::Column::Version, "installed_version")
@@ -1102,7 +1135,7 @@ impl AddonService {
                 .column_as(Category::Column::Icon, "category_icon")
                 .inner_join(Category::Entity)
                 .inner_join(AddonDetail::Entity)
-                .left_join(InstalledAddon::Entity)
+                .join(JoinType::LeftJoin, installed_addon_join(folder_id))
                 .left_join(GameCompat::Entity)
                 .filter(
                     Condition::any()
@@ -1135,71 +1168,161 @@ impl AddonService {
     // --- Addon folder management --------------------------------------------------------
     // region: addon_folders
 
-    /// On startup, ensure the `addon_folders` table is seeded.
-    /// If empty, insert a "Live" folder from `Config.addon_dir`.
+    /// Cache the resolved active addon directory so synchronous UI reads
+    /// (once per frame) don't need to query the database.
+    pub fn set_cached_active_dir(&self, path: Option<PathBuf>) {
+        if let Ok(mut cache) = self.active_dir_cache.lock() {
+            *cache = path;
+        }
+    }
+
+    fn cached_active_dir(&self) -> Option<PathBuf> {
+        self.active_dir_cache.lock().ok().and_then(|c| c.clone())
+    }
+
+    fn cached_folders(&self) -> Option<Vec<AddonFolders::Model>> {
+        self.folder_cache.lock().ok().and_then(|c| c.clone())
+    }
+
+    fn invalidate_folder_cache(&self) {
+        if let Ok(mut cache) = self.folder_cache.lock() {
+            *cache = None;
+        }
+    }
+
+    /// Load the folder list from the shared cache, falling back to the
+    /// database. Returns `None` (after logging) if the query fails.
+    async fn load_folders(&self) -> Option<Vec<AddonFolders::Model>> {
+        if let Some(folders) = self.cached_folders() {
+            return Some(folders);
+        }
+        match AddonFolders::Entity::find()
+            .order_by_asc(AddonFolders::Column::Id)
+            .all(&self.db)
+            .await
+        {
+            Ok(folders) => {
+                if let Ok(mut cache) = self.folder_cache.lock() {
+                    *cache = Some(folders.clone());
+                }
+                Some(folders)
+            }
+            Err(e) => {
+                warn!("Failed to query addon folders: {e}");
+                None
+            }
+        }
+    }
+
+    /// Clear the persisted active folder override, falling back to the DB default.
+    pub fn clear_active_folder(&mut self) {
+        if self.config.active_addon_folder_id.take().is_some() {
+            self.save_config();
+        }
+    }
+
+    /// On startup, ensure the `addon_folders` table is seeded and that the
+    /// default folder points at a usable path.
     pub async fn init_default_folder(&self) -> Result<()> {
-        let count = AddonFolders::Entity::find()
-            .count(&self.db)
+        let folders = AddonFolders::Entity::find()
+            .all(&self.db)
             .await
             .context(error::DbGetSnafu)?;
-        if count == 0 {
-            let path = self.config.addon_dir.to_string_lossy().to_string();
+        let config_path = self.config.addon_dir.clone();
+        let normalized_config = if config_path.as_os_str().is_empty() {
+            config_path.clone()
+        } else {
+            config_path.canonicalize().unwrap_or(config_path.clone())
+        };
+
+        if folders.is_empty() {
             AddonFolders::Entity::insert(AddonFolders::ActiveModel {
                 id: ActiveValue::NotSet,
                 label: ActiveValue::Set("Live".to_string()),
-                path: ActiveValue::Set(path),
+                path: ActiveValue::Set(normalized_config.to_string_lossy().to_string()),
                 is_default: ActiveValue::Set(1),
-                created_at: ActiveValue::Set("CURRENT_TIMESTAMP".to_string()),
+                created_at: ActiveValue::Set(chrono::Utc::now().to_rfc3339()),
             })
             .exec(&self.db)
             .await
             .context(error::DbPutSnafu)?;
             info!("Seeded default addon folder from config.addon_dir");
+            self.invalidate_folder_cache();
+            return Ok(());
+        }
+
+        // Repair a default folder left empty or stale by an earlier
+        // migration. Only when the configured path actually exists.
+        if let Some(default) = folders.iter().find(|f| f.is_default == 1) {
+            let default_path = Path::new(&default.path);
+            let config_str = normalized_config.to_string_lossy().to_string();
+            let should_repair = (default.path.is_empty() || !default_path.exists())
+                && !normalized_config.as_os_str().is_empty()
+                && normalized_config.exists()
+                && default.path != config_str;
+            if should_repair {
+                let mut active: AddonFolders::ActiveModel = default.clone().into_active_model();
+                active.path = ActiveValue::Set(config_str);
+                active.update(&self.db).await.context(error::DbPutSnafu)?;
+                info!(
+                    "Repaired default addon folder path to {}",
+                    normalized_config.display()
+                );
+                self.invalidate_folder_cache();
+            }
         }
         Ok(())
     }
 
-    /// Resolve the active addon folder path.
+    /// Resolve the active addon folder path and refresh the sync cache.
     /// Priority: config.active_addon_folder_id > DB row with is_default=1 > config.addon_dir.
     pub async fn get_active_addon_dir(&self) -> Result<PathBuf> {
-        if let Some(folder_id) = self.get_active_folder_id().await
-            && let Ok(Some(folder)) = AddonFolders::Entity::find_by_id(folder_id)
+        let folders = self.load_folders().await;
+        let resolved_id = folders.as_ref().and_then(|folders| {
+            self.config
+                .active_addon_folder_id
+                .filter(|id| folders.iter().any(|f| f.id == *id))
+                .or_else(|| folders.iter().find(|f| f.is_default == 1).map(|f| f.id))
+        });
+
+        let dir = match resolved_id {
+            Some(folder_id) => match AddonFolders::Entity::find_by_id(folder_id)
                 .one(&self.db)
                 .await
-        {
-            return Ok(PathBuf::from(folder.path));
-        }
+            {
+                Ok(Some(folder)) => PathBuf::from(folder.path),
+                Ok(None) => {
+                    warn!("Active addon folder {folder_id} not found; using config path");
+                    self.config.addon_dir.clone()
+                }
+                Err(e) => {
+                    warn!("Failed to load active addon folder {folder_id}: {e}");
+                    self.config.addon_dir.clone()
+                }
+            },
+            None => {
+                warn!("No addon folder configured; using config path");
+                self.config.addon_dir.clone()
+            }
+        };
 
-        // Ultimate fallback: config path
-        Ok(self.config.addon_dir.clone())
+        self.set_cached_active_dir(Some(dir.clone()));
+        Ok(dir)
     }
 
     /// Synchronous variant of [`get_active_addon_dir`].
-    /// Resolves the active addon directory via `block_in_place` using the
-    /// in-memory config. Does not reload from disk; callers that need to
-    /// persist changes should call `save_config()` explicitly.
+    /// Reads the cache refreshed by folder operations instead of querying the
+    /// database on every frame. Falls back to the configured path when the
+    /// cache has not been populated yet.
     pub fn get_active_addon_dir_sync(&self) -> PathBuf {
-        let fallback = self.config.addon_dir.clone();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async { self.get_active_addon_dir().await })
-        })
-        .unwrap_or_else(|e| {
-            info!("Fallback to config.addon_dir: {e}");
-            fallback
-        })
+        self.cached_active_dir()
+            .unwrap_or_else(|| self.config.addon_dir.clone())
     }
 
     /// Resolve the active addon folder ID.
     /// Priority: config.active_addon_folder_id > DB row with is_default=1 > None.
     async fn get_active_folder_id(&self) -> Option<i64> {
-        // Fetch all folders in a single query and resolve in memory.
-        let folders = match AddonFolders::Entity::find().all(&self.db).await {
-            Ok(folders) => folders,
-            Err(e) => {
-                log::warn!("Failed to query addon folders: {}", e);
-                return None;
-            }
-        };
+        let folders = self.load_folders().await?;
 
         // Try config reference first
         if let Some(id) = self.config.active_addon_folder_id
@@ -1212,15 +1335,33 @@ impl AddonService {
         folders.iter().find(|f| f.is_default == 1).map(|f| f.id)
     }
 
+    /// Like [`get_active_folder_id`], but fails when no folder is configured.
+    async fn active_folder_id_required(&self) -> Result<i64> {
+        self.get_active_folder_id()
+            .await
+            .context(error::AddonFolderNotConfiguredSnafu)
+    }
+
+    /// Switch the active folder for this session. Persisted in the config;
+    /// the database default is managed separately by
+    /// [`set_default_addon_folder`](Self::set_default_addon_folder).
+    pub fn set_active_addon_folder(&mut self, id: i64) {
+        self.config.active_addon_folder_id = Some(id);
+        self.save_config();
+    }
+
     /// List all registered addon folders.
     pub fn get_addon_folders(&self) -> ImmediateValuePromise<Vec<AddonFolders::Model>> {
-        let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
             let folders = AddonFolders::Entity::find()
                 .order_by_asc(AddonFolders::Column::Id)
-                .all(&db)
+                .all(&service.db)
                 .await
                 .context(error::DbGetSnafu)?;
+            if let Ok(mut cache) = service.folder_cache.lock() {
+                *cache = Some(folders.clone());
+            }
             Ok(folders)
         })
     }
@@ -1228,7 +1369,7 @@ impl AddonService {
     /// Add a new addon folder.
     /// Validates that the path exists, is a directory, and is not already registered.
     pub fn add_addon_folder(&self, label: String, path: PathBuf) -> ImmediateValuePromise<i64> {
-        let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
             // Validate path exists and is a directory
             if !(path.exists() && path.is_dir()) {
@@ -1244,10 +1385,12 @@ impl AddonService {
                 .to_string_lossy()
                 .to_string();
 
-            // Check for duplicate path
+            let txn = service.db.begin().await.context(error::DbPutSnafu)?;
+
+            // Check for duplicate path inside the transaction.
             let exists = AddonFolders::Entity::find()
                 .filter(AddonFolders::Column::Path.eq(normalized.clone()))
-                .one(&db)
+                .one(&txn)
                 .await
                 .context(error::DbGetSnafu)?
                 .is_some();
@@ -1262,19 +1405,23 @@ impl AddonService {
                 label: ActiveValue::Set(label),
                 path: ActiveValue::Set(normalized),
                 is_default: ActiveValue::Set(0),
-                created_at: ActiveValue::Set("CURRENT_TIMESTAMP".to_string()),
+                created_at: ActiveValue::Set(chrono::Utc::now().to_rfc3339()),
             };
-            let result = active.insert(&db).await.context(error::DbPutSnafu)?;
+            let result = active.insert(&txn).await.context(error::DbPutSnafu)?;
+            txn.commit().await.context(error::DbPutSnafu)?;
+            service.invalidate_folder_cache();
             Ok(result.id)
         })
     }
 
-    /// Set the default addon folder by ID.
+    /// Set the default addon folder by ID. Does not change the active folder
+    /// selection (see [`set_active_addon_folder`](Self::set_active_addon_folder)).
     pub fn set_default_addon_folder(&mut self, id: i64) -> ImmediateValuePromise<()> {
-        let mut service = self.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
-            let _folder = AddonFolders::Entity::find_by_id(id)
-                .one(&service.db)
+            let txn = service.db.begin().await.context(error::DbPutSnafu)?;
+            AddonFolders::Entity::find_by_id(id)
+                .one(&txn)
                 .await
                 .context(error::DbGetSnafu)?
                 .context(error::AddonFolderNotFoundSnafu { id })?;
@@ -1284,7 +1431,7 @@ impl AddonService {
                     AddonFolders::Column::IsDefault,
                     Expr::value(Value::Int(Some(0))),
                 )
-                .exec(&service.db)
+                .exec(&txn)
                 .await
                 .context(error::DbPutSnafu)?;
 
@@ -1293,23 +1440,72 @@ impl AddonService {
                 is_default: ActiveValue::Set(1),
                 ..Default::default()
             })
-            .exec(&service.db)
+            .exec(&txn)
             .await
             .context(error::DbPutSnafu)?;
+            txn.commit().await.context(error::DbPutSnafu)?;
 
-            service.config.active_addon_folder_id = Some(id);
-            service.save_config();
+            service.invalidate_folder_cache();
+            // Refresh the cache: with no explicit active folder, the default
+            // determines the active path.
+            let _ = service.get_active_addon_dir().await;
 
+            Ok(())
+        })
+    }
+
+    /// Point the currently active addon folder at `path`.
+    /// Used by onboarding and settings when the user picks a new game folder.
+    /// The caller updates `config.addon_dir` once this succeeds.
+    pub fn update_active_folder_path(&self, path: PathBuf) -> ImmediateValuePromise<()> {
+        let service = self.clone();
+        ImmediateValuePromise::new(async move {
+            let active_id = service.active_folder_id_required().await?;
+            let normalized = path
+                .canonicalize()
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+
+            let txn = service.db.begin().await.context(error::DbPutSnafu)?;
+
+            // Reject a path that belongs to a different folder entry.
+            if let Some(other) = AddonFolders::Entity::find()
+                .filter(AddonFolders::Column::Path.eq(normalized.clone()))
+                .one(&txn)
+                .await
+                .context(error::DbGetSnafu)?
+                && other.id != active_id
+            {
+                Err(error::Error::AddonFolderAlreadyExists {
+                    path: normalized.clone(),
+                })?;
+            }
+
+            let folder = AddonFolders::Entity::find_by_id(active_id)
+                .one(&txn)
+                .await
+                .context(error::DbGetSnafu)?
+                .context(error::AddonFolderNotFoundSnafu { id: active_id })?;
+            let mut active: AddonFolders::ActiveModel = folder.into_active_model();
+            active.path = ActiveValue::Set(normalized);
+            active.update(&txn).await.context(error::DbPutSnafu)?;
+            txn.commit().await.context(error::DbPutSnafu)?;
+
+            service.invalidate_folder_cache();
+            let _ = service.get_active_addon_dir().await;
             Ok(())
         })
     }
 
     /// Remove an addon folder. Fails if it's the default or has associated addons.
     pub fn remove_addon_folder(&mut self, id: i64) -> ImmediateValuePromise<()> {
-        let mut service = self.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
+            let txn = service.db.begin().await.context(error::DbPutSnafu)?;
+
             let folder = AddonFolders::Entity::find_by_id(id)
-                .one(&service.db)
+                .one(&txn)
                 .await
                 .context(error::DbGetSnafu)?
                 .context(error::AddonFolderNotFoundSnafu { id })?;
@@ -1322,19 +1518,19 @@ impl AddonService {
 
             let local_count = LocalAddon::Entity::find()
                 .filter(LocalAddon::Column::AddonFolderId.eq(Some(id)))
-                .count(&service.db)
+                .count(&txn)
                 .await
                 .context(error::DbGetSnafu)?;
 
             let git_count = GitAddon::Entity::find()
                 .filter(GitAddon::Column::AddonFolderId.eq(Some(id)))
-                .count(&service.db)
+                .count(&txn)
                 .await
                 .context(error::DbGetSnafu)?;
 
             let installed_count = InstalledAddon::Entity::find()
-                .filter(InstalledAddon::Column::AddonFolderId.eq(Some(id)))
-                .count(&service.db)
+                .filter(InstalledAddon::Column::AddonFolderId.eq(id))
+                .count(&txn)
                 .await
                 .context(error::DbGetSnafu)?;
 
@@ -1346,15 +1542,12 @@ impl AddonService {
                 })?;
             }
 
-            folder
-                .delete(&service.db)
-                .await
-                .context(error::DbDeleteSnafu)?;
+            folder.delete(&txn).await.context(error::DbDeleteSnafu)?;
+            txn.commit().await.context(error::DbPutSnafu)?;
 
-            if service.config.active_addon_folder_id == Some(id) {
-                service.config.active_addon_folder_id = None;
-                service.save_config();
-            }
+            service.invalidate_folder_cache();
+            // Refresh the cache in case the removed folder was active.
+            let _ = service.get_active_addon_dir().await;
 
             Ok(())
         })
@@ -1741,8 +1934,9 @@ impl AddonService {
         &self,
         category_id: i64,
     ) -> ImmediateValuePromise<Vec<AddonShowDetails>> {
-        let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
+            let folder_id = service.active_folder_id_required().await?;
             let addons = DbAddon::Entity::find()
                 .column_as(DbAddon::Column::Version, "version")
                 .column_as(InstalledAddon::Column::Version, "installed_version")
@@ -1758,7 +1952,7 @@ impl AddonService {
                     JoinType::InnerJoin,
                     CategoryParent::Relation::Category1.def(),
                 )
-                .left_join(InstalledAddon::Entity)
+                .join(JoinType::LeftJoin, installed_addon_join(folder_id))
                 .filter(
                     Condition::any()
                         .add(Category::Column::Id.eq(category_id))
@@ -1766,7 +1960,7 @@ impl AddonService {
                 )
                 .group_by(DbAddon::Column::Id)
                 .into_model::<AddonShowDetails>()
-                .all(&db)
+                .all(&service.db)
                 .await
                 .context(error::DbGetSnafu)?;
             Ok(addons)
@@ -1820,20 +2014,28 @@ impl AddonService {
         let db = self.db.clone();
         let config = self.config.clone();
         let api = self.api.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
             info!("Updating HarvestMap data...");
             // ensure HarvestMap-Data installed (id: 3034)
             const HMD_ID: i64 = 3034;
 
-            let hmd_addon = InstalledAddon::Entity::find_by_id(HMD_ID)
+            let hmd_addon = InstalledAddon::Entity::find()
+                .filter(InstalledAddon::Column::AddonId.eq(HMD_ID))
                 .one(&db)
                 .await
                 .context(error::DbGetSnafu)?;
             ensure!(hmd_addon.is_some(), error::HarvestMapDataNotInstalledSnafu);
 
-            let base_dir = config.addon_dir.parent().unwrap_or(&config.addon_dir);
+            // HarvestMap lives in the active folder, not necessarily the
+            // legacy config.addon_dir.
+            let active_addon_dir = service.get_active_addon_dir().await?;
+            let base_dir = active_addon_dir
+                .parent()
+                .unwrap_or(&active_addon_dir)
+                .to_path_buf();
             let saved_var_dir = base_dir.join("SavedVariables");
-            let addon_dir = config.addon_dir.join("HarvestMapData");
+            let addon_dir = active_addon_dir.join("HarvestMapData");
             let mut empty_file = addon_dir.join("Main");
             empty_file.push("emptyTable.lua");
 
@@ -2006,14 +2208,10 @@ impl AddonService {
             let addon_dir = service.get_active_addon_dir().await?;
 
             let git_repos = {
-                let db_clone = service.db.clone();
+                let scan_service = service.clone();
                 let addon_dir_clone = addon_dir.clone();
                 tokio::task::spawn_blocking(move || {
-                    let service = AddonService {
-                        db: db_clone,
-                        ..Default::default()
-                    };
-                    service.p_find_git_repositories(&addon_dir_clone)
+                    scan_service.p_find_git_repositories(&addon_dir_clone)
                 })
                 .await
                 .unwrap_or_default()
@@ -2415,17 +2613,18 @@ impl AddonService {
         let service = self.clone();
         ImmediateValuePromise::new(async move {
             let addon_dir = service.get_active_addon_dir().await?;
-            let folder_id = service.get_active_folder_id().await;
+            let folder_id = service.active_folder_id_required().await?;
             let mut all = Vec::new();
 
             // 1. ESOUI addons (reuse the existing logic)
-            let esoui_addons = fetch_installed_esoui_addons(&service.db, &addon_dir).await?;
+            let esoui_addons =
+                fetch_installed_esoui_addons(&service.db, &addon_dir, folder_id).await?;
             for addon in esoui_addons {
                 all.push(InstalledAddonDetails::from_esoui(addon));
             }
 
             // 2. Local addons
-            let local_addons = fetch_local_addons(&service.db, folder_id).await?;
+            let local_addons = fetch_local_addons(&service.db, Some(folder_id)).await?;
             for addon in local_addons {
                 let version = addon.version.clone().unwrap_or_default();
                 let installed = addon.installed_version.clone();
@@ -2450,7 +2649,7 @@ impl AddonService {
             }
 
             // 3. Git addons
-            let git_addons = fetch_git_addons(&service.db, folder_id).await?;
+            let git_addons = fetch_git_addons(&service.db, Some(folder_id)).await?;
             for addon in git_addons {
                 let version = addon.version.clone().unwrap_or_default();
                 let installed = addon.installed_version.clone();
@@ -2656,7 +2855,10 @@ impl AddonService {
         esoui_addon_id: i64,
     ) -> ImmediateValuePromise<()> {
         let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
+            let folder_id = service.active_folder_id_required().await?;
+
             // Verify the ESOUI addon exists and fetch its details
             let esoui_addon = DbAddon::Entity::find_by_id(esoui_addon_id)
                 .one(&db)
@@ -2669,15 +2871,18 @@ impl AddonService {
                 addon_id: ActiveValue::Set(esoui_addon_id),
                 version: ActiveValue::Set(esoui_addon.version.clone()),
                 date: ActiveValue::Set(esoui_addon.date.clone()),
-                addon_folder_id: ActiveValue::Set(None),
+                addon_folder_id: ActiveValue::Set(folder_id),
             })
             .on_conflict(
-                OnConflict::column(InstalledAddon::Column::AddonId)
-                    .update_columns([
-                        InstalledAddon::Column::Date,
-                        InstalledAddon::Column::Version,
-                    ])
-                    .to_owned(),
+                OnConflict::columns([
+                    InstalledAddon::Column::AddonId,
+                    InstalledAddon::Column::AddonFolderId,
+                ])
+                .update_columns([
+                    InstalledAddon::Column::Date,
+                    InstalledAddon::Column::Version,
+                ])
+                .to_owned(),
             )
             .exec(&db)
             .await
@@ -2755,9 +2960,10 @@ impl AddonService {
         &self,
         author: String,
     ) -> ImmediateValuePromise<Vec<AddonShowDetails>> {
-        let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
             info!("Getting addons by author: {author}");
+            let folder_id = service.active_folder_id_required().await?;
             let results = DbAddon::Entity::find()
                 .column_as(DbAddon::Column::Version, "version")
                 .column_as(InstalledAddon::Column::Version, "installed_version")
@@ -2769,10 +2975,10 @@ impl AddonService {
                 .column_as(Expr::value("NULL"), "game_compat_name")
                 .column_as(Category::Column::Icon, "category_icon")
                 .inner_join(Category::Entity)
-                .left_join(InstalledAddon::Entity)
+                .join(JoinType::LeftJoin, installed_addon_join(folder_id))
                 .filter(DbAddon::Column::AuthorName.eq(author))
                 .into_model::<AddonShowDetails>()
-                .all(&db)
+                .all(&service.db)
                 .await
                 .context(error::DbGetSnafu)?;
             info!("Done getting addons!");
@@ -2825,7 +3031,9 @@ impl AddonService {
     /// Restore backed up data from file to database
     pub fn restore_backup(&self, file: PathBuf) -> ImmediateValuePromise<()> {
         let db = self.db.clone();
+        let service = self.clone();
         ImmediateValuePromise::new(async move {
+            let folder_id = service.active_folder_id_required().await?;
             let mut f = File::open(file)?;
             let mut buf = String::new();
             f.read_to_string(&mut buf)?;
@@ -2861,8 +3069,11 @@ impl AddonService {
                     );
                 }
 
-                // Delete existing installed addon data
-                InstalledAddon::Entity::delete_many().exec(&db).await?;
+                // Delete existing installed addon data for the active folder
+                InstalledAddon::Entity::delete_many()
+                    .filter(InstalledAddon::Column::AddonFolderId.eq(folder_id))
+                    .exec(&db)
+                    .await?;
 
                 // Insert only entries whose addon still exists
                 let installed_addons: Vec<InstalledAddon::ActiveModel> = data
@@ -2873,7 +3084,7 @@ impl AddonService {
                         addon_id: ActiveValue::Set(x.addon_id),
                         version: ActiveValue::Set("0".to_owned()),
                         date: ActiveValue::Set(x.date),
-                        addon_folder_id: ActiveValue::Set(None),
+                        addon_folder_id: ActiveValue::Set(folder_id),
                     })
                     .collect();
 
@@ -3184,12 +3395,25 @@ async fn check_non_esoui_deps<T, F>(
     }
 }
 
+/// Left-join condition for `installed_addon`, restricted to one addon folder
+/// so multi-folder rows don't duplicate or shadow results.
+fn installed_addon_join(folder_id: i64) -> sea_orm::entity::RelationDef {
+    DbAddon::Relation::InstalledAddon
+        .def()
+        .on_condition(move |_left, right| {
+            Expr::col((right, InstalledAddon::Column::AddonFolderId))
+                .eq(folder_id)
+                .into_condition()
+        })
+}
+
 /// Fetch ESOUI installed addons. Scans the filesystem for manifests, detects
 /// untracked addons, registers nested sub-directories and dependencies, then
 /// returns the full installed set.
 async fn fetch_installed_esoui_addons(
     db: &DatabaseConnection,
     addon_dir: &Path,
+    folder_id: i64,
 ) -> Result<Vec<AddonShowDetails>> {
     // 1. Check for untracked installed addons
     info!("Checking for untracked addons");
@@ -3377,7 +3601,7 @@ where i.addon_id is null
             addon_id: ActiveValue::Set(addon_id),
             version: ActiveValue::Set(version),
             date: ActiveValue::Set(now.to_string()),
-            addon_folder_id: ActiveValue::Set(None),
+            addon_folder_id: ActiveValue::Set(folder_id),
         })
         .collect();
 
@@ -3478,6 +3702,7 @@ where i.addon_id is null
         .column_as(Category::Column::Icon, "category_icon")
         .inner_join(Category::Entity)
         .inner_join(InstalledAddon::Entity)
+        .filter(InstalledAddon::Column::AddonFolderId.eq(folder_id))
         .into_model::<AddonShowDetails>()
         .all(db)
         .await
@@ -3504,6 +3729,8 @@ mod addon_folder_tests {
             db,
             errors: Arc::new(Mutex::new(Vec::new())),
             git_available: false,
+            active_dir_cache: Arc::new(Mutex::new(None)),
+            folder_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3720,5 +3947,184 @@ mod addon_folder_tests {
                 .unwrap_or(false)),
             "expected AddonFolderPathInvalid error for file path"
         );
+    }
+
+    #[tokio::test]
+    async fn test_set_active_addon_folder_updates_config() {
+        let mut service = new_test_service().await;
+        let tmpdir = TempDir::new().unwrap();
+        let pts_dir = tmpdir.path().join("pts");
+        std::fs::create_dir(&pts_dir).unwrap();
+        let mut promise = service.add_addon_folder("PTS".to_string(), pts_dir);
+        let new_id = resolve_promise(&mut promise).await.expect("should succeed");
+
+        service.set_active_addon_folder(new_id);
+
+        assert_eq!(service.config.active_addon_folder_id, Some(new_id));
+        assert_eq!(service.get_active_folder_id().await, Some(new_id));
+    }
+
+    #[tokio::test]
+    async fn test_set_default_keeps_active_selection() {
+        let mut service = new_test_service().await;
+        let tmpdir = TempDir::new().unwrap();
+        let pts_dir = tmpdir.path().join("pts");
+        std::fs::create_dir(&pts_dir).unwrap();
+        let mut promise = service.add_addon_folder("PTS".to_string(), pts_dir);
+        let new_id = resolve_promise(&mut promise).await.expect("should succeed");
+
+        service.set_active_addon_folder(1);
+        let mut promise = service.set_default_addon_folder(new_id);
+        resolve_promise(&mut promise).await.expect("should succeed");
+
+        // The active selection is independent from the database default.
+        assert_eq!(service.config.active_addon_folder_id, Some(1));
+        assert_eq!(service.get_active_folder_id().await, Some(1));
+        let folders = AddonFolders::Entity::find().all(&service.db).await.unwrap();
+        assert_eq!(
+            folders.iter().find(|f| f.id == new_id).unwrap().is_default,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_active_folder_path() {
+        let service = new_test_service().await;
+        let tmpdir = TempDir::new().unwrap();
+        let new_dir = tmpdir.path().join("AddOns");
+        std::fs::create_dir(&new_dir).unwrap();
+
+        let mut promise = service.update_active_folder_path(new_dir.clone());
+        resolve_promise(&mut promise).await.expect("should succeed");
+
+        let folder = AddonFolders::Entity::find()
+            .one(&service.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            folder.path,
+            new_dir.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            service
+                .get_active_addon_dir()
+                .await
+                .unwrap()
+                .to_string_lossy(),
+            folder.path
+        );
+    }
+
+    #[tokio::test]
+    async fn test_same_addon_in_multiple_folders() {
+        let service = new_test_service().await;
+        let second_id = AddonFolders::Entity::insert(AddonFolders::ActiveModel {
+            id: ActiveValue::NotSet,
+            label: ActiveValue::Set("PTS".to_string()),
+            path: ActiveValue::Set("/tmp/pts-addons".to_string()),
+            is_default: ActiveValue::Set(0),
+            created_at: ActiveValue::Set("2026-01-01T00:00:00Z".to_string()),
+        })
+        .exec(&service.db)
+        .await
+        .unwrap()
+        .last_insert_id;
+
+        // Parent rows for the installed_addon foreign key.
+        for sql in [
+            "INSERT INTO category (id, title) VALUES (1, 'Category')",
+            "INSERT INTO addon (id, category_id, version, date, name) \
+             VALUES (42, '1', '1.0', '2026-01-01', 'Addon')",
+        ] {
+            service
+                .db
+                .execute_raw(Statement::from_string(DbBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+
+        for folder_id in [1, second_id] {
+            LocalAddon::Entity::insert(LocalAddon::ActiveModel {
+                id: ActiveValue::NotSet,
+                directory: ActiveValue::Set("SameDir".to_string()),
+                title: ActiveValue::Set("Same addon".to_string()),
+                author: ActiveValue::Set(None),
+                version: ActiveValue::Set(None),
+                add_on_version: ActiveValue::Set(None),
+                description: ActiveValue::Set(None),
+                addon_folder_id: ActiveValue::Set(Some(folder_id)),
+            })
+            .exec(&service.db)
+            .await
+            .expect("same directory should be allowed in a different folder");
+
+            InstalledAddon::Entity::insert(InstalledAddon::ActiveModel {
+                addon_id: ActiveValue::Set(42),
+                addon_folder_id: ActiveValue::Set(folder_id),
+                version: ActiveValue::Set("1.0".to_string()),
+                date: ActiveValue::Set("2026-01-01".to_string()),
+            })
+            .exec(&service.db)
+            .await
+            .expect("same addon should be allowed in a different folder");
+        }
+
+        assert_eq!(
+            LocalAddon::Entity::find().count(&service.db).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            InstalledAddon::Entity::find()
+                .count(&service.db)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_migration_roundtrip() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_migration_backfills_existing_rows() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        // Apply every migration except the addon-folder one (the last).
+        migration::Migrator::up(&db, Some(9)).await.unwrap();
+
+        for sql in [
+            "INSERT INTO category (id, title) VALUES (1, 'Category')",
+            "INSERT INTO addon (id, category_id, version, date, name) \
+             VALUES (42, '1', '1.0', '2026-01-01', 'Addon')",
+            "INSERT INTO installed_addon (addon_id, version, date) \
+             VALUES (42, '1.0', '2026-01-01')",
+            "INSERT INTO local_addon (id, directory, title) VALUES (7, 'SomeAddon', 'Some')",
+        ] {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+
+        migration::Migrator::up(&db, None).await.unwrap();
+
+        let folder = AddonFolders::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let installed = InstalledAddon::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.addon_id, 42);
+        assert_eq!(installed.addon_folder_id, folder.id);
+        let local = LocalAddon::Entity::find().one(&db).await.unwrap().unwrap();
+        assert_eq!(local.addon_folder_id, Some(folder.id));
     }
 }

@@ -7,13 +7,14 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(unique)]
+    #[sea_orm(unique_key = "idx_local_addon_dir_folder")]
     pub directory: String,
     pub title: String,
     pub author: Option<String>,
     pub version: Option<String>,
     pub add_on_version: Option<i64>,
     pub description: Option<String>,
+    #[sea_orm(unique_key = "idx_local_addon_dir_folder")]
     pub addon_folder_id: Option<i64>,
 }
 

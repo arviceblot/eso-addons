@@ -53,16 +53,21 @@ pub fn suggest_alternate_game_path(path: &Path) -> Option<String> {
     None
 }
 
+/// True when any path segment equals `name` (case-insensitive).
+/// Splits on both separators so Windows-style paths work on any platform.
+fn has_path_segment(path: &Path, name: &str) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case(name))
+}
+
 /// Detect a human-readable label for an addon folder based on its path.
 /// Returns "Live", "PTS", a capitalized basename, or "Custom".
 pub fn detect_folder_label(path: &Path) -> String {
-    let path_str = path.to_string_lossy().to_string();
-    let lower = path_str.to_lowercase();
-
-    if lower.contains("pts") {
+    if has_path_segment(path, "pts") {
         return "PTS".to_string();
     }
-    if lower.contains("live") {
+    if has_path_segment(path, "live") {
         return "Live".to_string();
     }
 
@@ -234,13 +239,18 @@ mod tests {
         );
         // PTS takes precedence over Live
         assert_eq!(
-            detect_folder_label(Path::new("/games/ESO/live-pts-mixed/AddOns")),
+            detect_folder_label(Path::new("/games/ESO/live/pts/AddOns")),
             "PTS"
         );
         // Case insensitive
         assert_eq!(
             detect_folder_label(Path::new("/games/ESO/PTS/AddOns")),
             "PTS"
+        );
+        // Substrings inside other components are not folder markers
+        assert_eq!(
+            detect_folder_label(Path::new("/home/olive/AddOns")),
+            "AddOns"
         );
     }
 

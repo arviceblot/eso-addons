@@ -7,9 +7,10 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub addon_id: i64,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub addon_folder_id: i64,
     pub version: String,
     pub date: String,
-    pub addon_folder_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

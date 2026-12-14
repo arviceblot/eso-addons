@@ -106,11 +106,15 @@ impl<T: Send + 'static> PromisedValue<T> {
             _ => {}
         }
     }
-    pub fn poll_recording(&mut self, service: &AddonService, context: &str) {
+    /// Poll and record any error on the service. Returns the error message so
+    /// views can surface it inline as well.
+    pub fn poll_recording(&mut self, service: &AddonService, context: &str) -> Option<String> {
         self.poll();
         if let Some(err) = self.error.take() {
-            service.record_error(context.to_string(), err);
+            service.record_error(context.to_string(), &err);
+            return Some(err);
         }
+        None
     }
     pub fn set(&mut self, value_promise: ImmediateValuePromise<T>) {
         self.promise = Some(value_promise);
@@ -134,9 +138,31 @@ impl<T: Send + 'static> PromisedValue<T> {
     }
 }
 
+/// Largest char boundary less than or equal to `index`.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Smallest char boundary greater than or equal to `index`.
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 pub fn truncate_len(text: &String, length: usize) -> String {
     if text.len() > length + 4 {
-        let mut new_text = text[..length].to_string();
+        let mut new_text = text[..floor_char_boundary(text, length)].to_string();
         new_text.push_str(" ...");
         return new_text;
     }
@@ -152,9 +178,12 @@ pub fn truncate_path_display(path: &str) -> String {
     let start_len = 15;
     let mid_len = 9; // "///...///"
     let end_len = MAX_LEN - start_len - mid_len; // 36
-    let start = &path[..start_len];
-    let end = &path[path.len() - end_len..];
-    format!("{start}///...///{end}")
+    let start_end = floor_char_boundary(path, start_len);
+    let end_start = ceil_char_boundary(path, path.len() - end_len);
+    if start_end >= end_start {
+        return path.to_string();
+    }
+    format!("{}///...///{}", &path[..start_end], &path[end_start..])
 }
 
 use egui_extras::{Column, TableBuilder};
@@ -964,5 +993,21 @@ mod tests {
         assert!(truncated.len() <= 60);
         assert!(truncated.starts_with("/home/user/My "));
         assert!(truncated.ends_with("ery/deep/path"));
+    }
+
+    #[test]
+    fn test_truncate_path_display_multibyte() {
+        // Multibyte characters straddling the fixed byte offsets must not panic.
+        let path = "/home/üser/My Games/The Elder Scrolls Online/live/AddOns/very/deep/path";
+        let truncated = truncate_path_display(path);
+        assert!(truncated.contains("///...///"));
+        assert!(truncated.len() <= 60);
+    }
+
+    #[test]
+    fn test_truncate_len_multibyte() {
+        let text = "äöüäöüäöüäöüäöüäöü".to_string();
+        let truncated = truncate_len(&text, 5);
+        assert!(truncated.ends_with(" ..."));
     }
 }
