@@ -20,7 +20,6 @@ A cross-platform, unofficial addon manager for The Elder Scrolls Online compatib
 - Resolve missing dependencies, with per-folder ignore / satisfied-by overrides
 - Options to auto update Tamriel Trade Centre prices and HarvestMap data
 - Light and dark UI themes
-- No Java!
 - Import managed addons from Minion
 
 ## Installing
