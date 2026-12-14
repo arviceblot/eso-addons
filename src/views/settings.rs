@@ -5,13 +5,16 @@ use std::path::PathBuf;
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, Stroke, Visuals, Window};
 use eso_addons_core::config;
 use eso_addons_core::service::AddonService;
+use eso_addons_core::service::fs_util::{detect_folder_label, suggest_alternate_game_path};
 use eso_addons_core::service::result::MinionBackupEntry;
 use rfd::AsyncFileDialog;
 
 use crate::views::View;
 use crate::{REPO, VERSION};
 
-use super::ui_helpers::{AddonResponse, AddonResponseType, InstalledAddonSource, PromisedValue};
+use super::ui_helpers::{
+    AddonResponse, AddonResponseType, InstalledAddonSource, PromisedValue, truncate_path_display,
+};
 
 /// TamrielTradeCentre addon id, required for the TTC PriceTable update.
 const TTC_ADDON_ID: i64 = 1245;
@@ -24,6 +27,16 @@ pub struct Settings {
     addon_dir_dialog: PromisedValue<Option<String>>,
     folder_update: Option<PromisedValue<()>>,
     pending_addon_path: Option<PathBuf>,
+
+    // Add addon folder: button -> inline form
+    add_folder_dialog: PromisedValue<Option<String>>,
+    /// Whether the "Add Folder" inline form is expanded
+    add_folder_expanded: bool,
+    /// Text input buffer for the folder label
+    add_folder_label_input: String,
+    /// Path selected by the dialog (set before submitting)
+    add_folder_path: Option<String>,
+    add_folder_result: PromisedValue<i64>,
 
     // Minion import: scan -> select -> import
     minion_dialog: PromisedValue<Option<String>>,
@@ -44,6 +57,11 @@ pub struct Settings {
 impl Settings {
     pub fn set_installed_ids(&mut self, ids: HashSet<i64>) {
         self.installed_ids = ids;
+    }
+
+    /// Whether the add-folder workflow still has background work in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.add_folder_dialog.is_polling() || self.add_folder_result.is_polling()
     }
 
     fn poll(&mut self, service: &mut AddonService) -> AddonResponse {
@@ -92,6 +110,32 @@ impl Settings {
                 service.save_config();
             }
             response.response_type = AddonResponseType::AddonsChanged;
+        }
+
+        // poll add folder dialog
+        self.add_folder_dialog
+            .poll_recording(service, "Selecting addon folder");
+        if self.add_folder_dialog.is_ready() {
+            self.add_folder_dialog.handle();
+            // Store selected path and auto-detect label if input is empty
+            if let Some(Some(path)) = self.add_folder_dialog.value.as_ref() {
+                self.add_folder_path = Some(path.clone());
+                if self.add_folder_label_input.is_empty() {
+                    self.add_folder_label_input = detect_folder_label(&PathBuf::from(path));
+                }
+            }
+        }
+
+        // poll add folder result
+        self.add_folder_result
+            .poll_recording(service, "Adding addon folder");
+        if self.add_folder_result.is_ready() {
+            self.add_folder_result.handle();
+            // Collapse form and clear state
+            self.add_folder_expanded = false;
+            self.add_folder_label_input.clear();
+            self.add_folder_path = None;
+            response.response_type = AddonResponseType::FoldersChanged;
         }
 
         // poll minion scan (auto-discovery)
@@ -215,6 +259,7 @@ impl View for Settings {
         service: &mut AddonService,
     ) -> AddonResponse {
         let mut response = self.poll(service);
+        let browse_suggested = suggest_alternate_game_path(&service.get_active_addon_dir_sync());
         let ttc_installed = self.installed_ids.contains(&TTC_ADDON_ID);
         let hm_installed = self.installed_ids.contains(&HM_DATA_ADDON_ID);
         ScrollArea::vertical().show(ui, |ui| {
@@ -282,6 +327,66 @@ impl View for Settings {
                     ui.label(service.get_active_addon_dir_sync().to_string_lossy());
                 });
             });
+            ui.add_space(5.0);
+            if !self.add_folder_expanded {
+                if ui
+                    .button(RichText::new("➕ Add Folder").heading())
+                    .clicked()
+                {
+                    self.add_folder_expanded = true;
+                    self.add_folder_label_input.clear();
+                    self.add_folder_path = None;
+                }
+            } else {
+                // Inline form for adding a folder
+                ui.horizontal(|ui| {
+                    ui.label("Label:");
+                    ui.text_edit_singleline(&mut self.add_folder_label_input);
+                });
+                ui.horizontal(|ui| {
+                    if let Some(ref path) = self.add_folder_path {
+                        ui.label(RichText::new(truncate_path_display(path)).weak());
+                    } else {
+                        ui.label(RichText::new("No folder selected").weak());
+                    }
+                    if ui.button("🗁 Browse").clicked() {
+                        let suggested = browse_suggested;
+                        self.add_folder_dialog.set_infallible(async move {
+                            let dialog = AsyncFileDialog::new().set_title("Select addon folder");
+                            let dialog = if let Some(suggested) = suggested {
+                                dialog.set_directory(&suggested)
+                            } else {
+                                dialog
+                            };
+                            dialog
+                                .pick_folder()
+                                .await
+                                .map(|path| path.path().to_string_lossy().to_string())
+                        });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label_ok = !self.add_folder_label_input.trim().is_empty();
+                    let path_ok = self.add_folder_path.is_some();
+                    if ui
+                        .add_enabled(label_ok && path_ok, Button::new("Confirm"))
+                        .clicked()
+                    {
+                        let label = self.add_folder_label_input.trim().to_string();
+                        let path = self.add_folder_path.clone().expect(
+                            "add_folder_path should be Some; button is only enabled when path is set",
+                        );
+                        self.add_folder_result.set(service.detached(|s| async move {
+                            s.add_addon_folder(label, PathBuf::from(path)).await
+                        }));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.add_folder_expanded = false;
+                        self.add_folder_label_input.clear();
+                        self.add_folder_path = None;
+                    }
+                });
+            }
             ui.add_space(5.0);
             ui.separator();
             ui.add_space(5.0);

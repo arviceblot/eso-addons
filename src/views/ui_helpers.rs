@@ -218,6 +218,8 @@ pub enum AddonResponseType {
     AddonName,
     /// Generic response that the installed addons have changed
     AddonsChanged,
+    /// The registered addon folders changed (added, removed or updated)
+    FoldersChanged,
     AuthorName,
     /// Check for updates
     CheckUpdate,

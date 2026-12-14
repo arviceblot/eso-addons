@@ -5,7 +5,6 @@ use eframe::egui::{self, RichText, Visuals, vec2};
 use entity::addon_folders;
 use eso_addons_core::config;
 use eso_addons_core::service::AddonService;
-use eso_addons_core::service::fs_util::{detect_folder_label, suggest_alternate_game_path};
 use eso_addons_core::service::result::{AddonDepOption, AddonScanResult, ManifestAddonDetails};
 use std::collections::HashMap;
 use std::io;
@@ -27,7 +26,7 @@ use views::search::Search;
 use views::settings::Settings;
 use views::ui_helpers::{
     AddonResponse, AddonResponseType, InstalledAddonRow, InstalledAddonSource, PromisedValue,
-    ViewOpt, truncate_path_display,
+    ViewOpt,
 };
 use views::{ResetView, View};
 
@@ -132,14 +131,6 @@ struct EamApp {
     initial_scan_done: bool,
     /// Addon folder management
     addon_folders: PromisedValue<Vec<addon_folders::Model>>,
-    add_folder_dialog: PromisedValue<Option<String>>,
-    /// Whether the "Add Folder" inline form is expanded
-    add_folder_expanded: bool,
-    /// Text input buffer for the folder label
-    add_folder_label_input: String,
-    /// Path selected by the dialog (set before submitting)
-    add_folder_path: Option<String>,
-    add_folder_result: PromisedValue<i64>,
     set_default_folder: PromisedValue<()>,
     remove_folder: PromisedValue<()>,
     folder_to_remove: Option<i64>,
@@ -196,11 +187,6 @@ impl EamApp {
             smoke_reported: false,
             initial_scan_done: false,
             addon_folders: PromisedValue::default(),
-            add_folder_dialog: PromisedValue::default(),
-            add_folder_expanded: false,
-            add_folder_label_input: String::new(),
-            add_folder_path: None,
-            add_folder_result: PromisedValue::default(),
             set_default_folder: PromisedValue::default(),
             remove_folder: PromisedValue::default(),
             folder_to_remove: None,
@@ -436,32 +422,6 @@ impl EamApp {
             self.addon_folders.handle();
         }
 
-        // Poll add folder dialog
-        self.add_folder_dialog
-            .poll_recording(&self.service, "Selecting addon folder");
-        if self.add_folder_dialog.is_ready() {
-            self.add_folder_dialog.handle();
-            // Store selected path and auto-detect label if input is empty
-            if let Some(Some(path)) = self.add_folder_dialog.value.as_ref() {
-                self.add_folder_path = Some(path.clone());
-                if self.add_folder_label_input.is_empty() {
-                    self.add_folder_label_input = detect_folder_label(&PathBuf::from(path));
-                }
-            }
-        }
-
-        // Poll add folder result
-        self.add_folder_result
-            .poll_recording(&self.service, "Adding addon folder");
-        if self.add_folder_result.is_ready() {
-            self.add_folder_result.handle();
-            self.handle_folder_operation_result();
-            // Collapse form and clear state
-            self.add_folder_expanded = false;
-            self.add_folder_label_input.clear();
-            self.add_folder_path = None;
-        }
-
         // Poll set default folder
         self.set_default_folder
             .poll_recording(&self.service, "Setting default addon folder");
@@ -499,8 +459,7 @@ impl EamApp {
             || self.missing_deps.is_polling()
             || self.install_missing_deps.is_polling()
             || self.addon_folders.is_polling()
-            || self.add_folder_dialog.is_polling()
-            || self.add_folder_result.is_polling()
+            || self.settings.has_pending_work()
             || self.set_default_folder.is_polling()
             || self.remove_folder.is_polling()
             || self.hm_data.is_some()
@@ -757,13 +716,6 @@ impl eframe::App for EamApp {
             return;
         }
 
-        // Pre-compute folder path for Browse dialog to avoid block_in_place
-        // inside egui render closures.
-        let browse_suggested = {
-            let current_dir = self.service.get_active_addon_dir_sync();
-            suggest_alternate_game_path(&current_dir)
-        };
-
         egui::Panel::left("main_left")
             .resizable(true)
             .default_size(200.0)
@@ -778,9 +730,6 @@ impl eframe::App for EamApp {
                         && !folders.is_empty()
                     {
                         ui.add_space(5.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("📁 Folder").strong());
-                        });
 
                         // Resolve the active folder: config override when it
                         // still exists, otherwise the DB default.
@@ -840,9 +789,11 @@ impl eframe::App for EamApp {
                                         .clicked()
                                 {
                                     let current_id = current.id;
-                                    self.set_default_folder.set(self.service.detached(|s| async move {
-                                        s.set_default_addon_folder(current_id).await
-                                    }));
+                                    self.set_default_folder.set(
+                                        self.service.detached(|s| async move {
+                                            s.set_default_addon_folder(current_id).await
+                                        }),
+                                    );
                                 }
 
                                 // Remove folder (only for non-default folders)
@@ -853,115 +804,21 @@ impl eframe::App for EamApp {
                                 {
                                     let current_id = current.id;
                                     self.folder_to_remove = Some(current_id);
-                                    self.remove_folder.set(self.service.detached(|s| async move {
-                                        s.remove_addon_folder(current_id).await
-                                    }));
+                                    self.remove_folder
+                                        .set(self.service.detached(|s| async move {
+                                            s.remove_addon_folder(current_id).await
+                                        }));
                                 }
                             });
                         }
 
                         if let Some((id, path)) = pending_active {
-                            self.service.set_cached_active_dir(Some(PathBuf::from(path)));
+                            self.service
+                                .set_cached_active_dir(Some(PathBuf::from(path)));
                             self.service.set_active_addon_folder(id);
                             self.handle_addons_changed();
                         }
-
-                            // Add folder: button or inline form
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                if !self.add_folder_expanded {
-                                    if ui.small_button("➕ Add Folder").clicked() {
-                                        self.add_folder_expanded = true;
-                                        self.add_folder_label_input.clear();
-                                        self.add_folder_path = None;
-                                    }
-                                } else {
-                                    // Inline form for adding a folder
-                                    ui.vertical(|ui| {
-                                        // Label input
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Label:").small());
-                                            ui.text_edit_singleline(
-                                                &mut self.add_folder_label_input,
-                                            );
-                                        });
-
-                                        // Path display / browse
-                                        ui.horizontal(|ui| {
-                                            if let Some(ref path) = self.add_folder_path {
-                                                ui.label(
-                                                    RichText::new(truncate_path_display(path))
-                                                        .small()
-                                                        .weak(),
-                                                );
-                                            } else {
-                                                ui.label(
-                                                    RichText::new("No folder selected")
-                                                        .small()
-                                                        .weak(),
-                                                );
-                                            }
-                                            if ui.small_button("🗁 Browse").clicked() {
-                                                let suggested = browse_suggested;
-                                                self.add_folder_dialog.set_infallible(
-                                                    async move {
-                                                        let dialog = rfd::AsyncFileDialog::new()
-                                                            .set_title("Select addon folder");
-                                                        let dialog =
-                                                            if let Some(suggested) = suggested {
-                                                                dialog.set_directory(&suggested)
-                                                            } else {
-                                                                dialog
-                                                            };
-                                                        dialog
-                                                            .pick_folder()
-                                                            .await
-                                                            .map(|path| {
-                                                                path.path()
-                                                                    .to_string_lossy()
-                                                                    .to_string()
-                                                            })
-                                                    },
-                                                );
-                                            }
-                                        });
-
-                                        // Confirm / Cancel
-                                        ui.horizontal(|ui| {
-                                            let label_ok =
-                                                !self.add_folder_label_input.trim().is_empty();
-                                            let path_ok = self.add_folder_path.is_some();
-                                            if ui
-                                                .add_enabled(
-                                                    label_ok && path_ok,
-                                                    egui::Button::new("Confirm"),
-                                                )
-                                                .clicked()
-                                            {
-                                                let label =
-                                                    self.add_folder_label_input.trim().to_string();
-                                                let path = self.add_folder_path.clone()
-                                                    .expect("add_folder_path should be Some; button is only enabled when path is set");
-                                                self.add_folder_result.set(
-                                                    self.service.detached(|s| async move {
-                                                        s.add_addon_folder(
-                                                            label,
-                                                            PathBuf::from(path),
-                                                        )
-                                                        .await
-                                                    }),
-                                                );
-                                            }
-                                            if ui.small_button("Cancel").clicked() {
-                                                self.add_folder_expanded = false;
-                                                self.add_folder_label_input.clear();
-                                                self.add_folder_path = None;
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        }
+                    }
 
                     ui.separator();
 
@@ -1166,6 +1023,9 @@ impl eframe::App for EamApp {
                 }
                 AddonResponseType::AddonsChanged => {
                     self.handle_addons_changed();
+                }
+                AddonResponseType::FoldersChanged => {
+                    self.handle_folder_operation_result();
                 }
                 AddonResponseType::None => {}
             }
