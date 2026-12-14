@@ -12,15 +12,19 @@ A cross-platform, unofficial addon manager for The Elder Scrolls Online compatib
 ## Features
 
 - Install, remove, and search addons from [esoui.com](https://www.esoui.com)
-- Manage Live and PTS addon folders side by side
-- Detect and manage manually installed addons and addons checked out from Git repositories
+- Manage addons from ESOUI, local files, and Git repositories
+- Manage Live, PTS, and custom addon folders side by side
+- Automatically detect installed addons, including manual installs and Git checkouts
+- Resolve missing dependencies, with per-folder ignore / satisfied-by overrides
 - Cross-platform support for Linux, macOS, and Windows
 - Specific support for ESO on the Steam Deck through Flathub
-- Automatically detect already installed addons
-- Resolve missing dependencies, with per-folder ignore / satisfied-by overrides
 - Options to auto update Tamriel Trade Centre prices and HarvestMap data
-- Light and dark UI themes
+- Light, dark, and system-matching UI themes
+- Configurable UI scaling for high-DPI displays
+- Backup and restore your managed addon list to/from a JSON file
 - Import managed addons from Minion
+
+See [docs/usage.md](docs/usage.md) for addon sources, multiple addon folders, and Minion import.
 
 ## Installing
 
@@ -61,6 +65,13 @@ flatpak run com.arviceblot.eso-addon-manager
 ```shell
 cargo run -p eso-addon-manager
 ```
+
+## Troubleshooting
+
+- Use **Clear Cache** in Settings to reset the local data cache
+- Use **Backup** / **Restore** to export and re-import your managed addon list
+- Logs are available in the config directory (linked in Settings)
+- Report issues on [GitHub](https://github.com/arviceblot/eso-addons/issues)
 
 ## Legacy
 

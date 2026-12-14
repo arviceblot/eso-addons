@@ -10,7 +10,7 @@ floor so the binary runs on older distributions while still linking dynamically
 
 ```shell
 cargo install --locked cargo-zigbuild
-pip install ziglang   # or install zig from your package manager
+pip install ziglang==0.16.0   # pinned to match CI; or install zig from your package manager
 ```
 
 ## 2. Build

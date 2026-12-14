@@ -246,19 +246,6 @@ impl AddonService {
             self.record_error("Saving config", e);
         }
     }
-
-    // --- Addon folder management --------------------------------------------------------
-    // region: addon_folders
-
-    // endregion
-
-    // region: Multi-source addon scanning
-
-    // endregion
-
-    // region: Backup/restore data
-
-    // endregion
 }
 
 async fn resolve_dirs_to_addons<C: ConnectionTrait>(
