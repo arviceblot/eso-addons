@@ -103,7 +103,7 @@ impl AddonService {
             // Locate BU-addons.txt inside the zip.
             let txt_index = archive
                 .file_names()
-                .position(|name| name.contains("BU-addons.txt"))
+                .position(|name| name.is_ok_and(|name| name.contains("BU-addons.txt")))
                 .context(error::MinionZipFileNotFoundSnafu {
                     name: "BU-addons.txt",
                     path: filepath.as_path(),

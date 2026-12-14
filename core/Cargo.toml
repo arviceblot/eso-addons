@@ -13,7 +13,7 @@ dirs = "7.0.0"
 regex = "1.12.3"
 tempfile = "3.27.0"
 futures = "0.3"
-walkdir = "2"
+walkdir = "3"
 reqwest = { version = "0.13.3", default-features = false, features = [
     "http2",
     "gzip",
@@ -23,7 +23,7 @@ reqwest = { version = "0.13.3", default-features = false, features = [
 ] }
 tokio = { version = "1.52.3", features = ["full"] }
 snafu = { version = "0.9.1", features = ["backtrace"] }
-zip = "8.6.0"
+zip = "9.1.2"
 sea-orm = { version = "2.0.4", features = [
     "sqlx-sqlite",
     "runtime-tokio-rustls",
