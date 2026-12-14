@@ -13,7 +13,7 @@ dirs = "7.0.0"
 regex = "1.12.3"
 tempfile = "3.27.0"
 futures = "0.3"
-walkdir = "2"
+walkdir = "3"
 reqwest = { version = "0.13.3", default-features = false, features = [
     "http2",
     "gzip",
