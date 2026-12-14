@@ -85,8 +85,10 @@ impl Details {
             .poll_recording(service, "Updating addon dependencies");
         if self.dep_mutation.is_ready() {
             self.dep_mutation.handle();
-            self.dep_view
-                .set(service.get_addon_dependency_view(self.addon_id));
+            let addon_id = self.addon_id;
+            self.dep_view.set(
+                service.detached(|s| async move { s.get_addon_dependency_view(addon_id).await }),
+            );
             self.row_state.clear();
             if self.dep_mutation_was_install {
                 self.dep_mutation_was_install = false;
@@ -111,10 +113,12 @@ impl Details {
     pub fn set_addon(&mut self, addon_id: i64, service: &mut AddonService) {
         self.mode = DetailMode::Esoui;
         self.addon_id = addon_id;
-        self.details.set(service.get_addon_details(addon_id));
-        self.images.set(service.get_addon_images(addon_id));
+        self.details
+            .set(service.detached(|s| async move { s.get_addon_details(addon_id).await }));
+        self.images
+            .set(service.detached(|s| async move { s.get_addon_images(addon_id).await }));
         self.dep_view
-            .set(service.get_addon_dependency_view(addon_id));
+            .set(service.detached(|s| async move { s.get_addon_dependency_view(addon_id).await }));
         self.view = DetailView::default();
         self.selected_image = String::default();
         self.bb_description = None;
@@ -128,11 +132,21 @@ impl Details {
     }
 
     pub fn set_manifest_addon(&mut self, addon: ManifestAddonDetails, service: &mut AddonService) {
+        let has_description = addon
+            .description
+            .as_ref()
+            .is_some_and(|description| !description.is_empty());
+        let has_deps = !addon.depends_on.is_empty() || !addon.optional_depends_on.is_empty();
         self.mode = DetailMode::Manifest;
         self.manifest_addon = Some(addon);
         self.manifest_dep_dirs
-            .set(service.get_installed_addon_directories());
-        self.view = DetailView::default();
+            .set(service.detached(|s| async move { s.get_installed_addon_directories().await }));
+        // Start on the Dependencies tab when there is nothing else to show.
+        self.view = if !has_description && has_deps {
+            DetailView::Dependencies
+        } else {
+            DetailView::default()
+        };
         self.reset_scroll = true;
     }
 
@@ -157,12 +171,6 @@ impl Details {
         let full_path_str = full_path.to_string_lossy().to_string();
 
         let has_deps = !addon.depends_on.is_empty() || !addon.optional_depends_on.is_empty();
-
-        // Default to Dependencies tab if no description and deps exist
-        let has_description = addon.description.as_ref().is_some_and(|d| !d.is_empty());
-        if !has_description && has_deps {
-            self.view = DetailView::Dependencies;
-        }
 
         let mut scroll_area = ScrollArea::vertical().auto_shrink([false, true]);
         let mut tab_changed = false;
@@ -436,11 +444,9 @@ impl View for Details {
                 ui.label(RichText::new(addon.name.as_str()).heading().strong());
                 if addon
                     .download_total
-                    .as_ref()
-                    .unwrap()
-                    .parse::<i64>()
-                    .unwrap()
-                    > 5000
+                    .as_deref()
+                    .and_then(|total| total.parse::<i64>().ok())
+                    .is_some_and(|total| total > 5000)
                 {
                     ui_show_star(ui);
                 }
@@ -607,9 +613,13 @@ impl View for Details {
                     }
                 }
                 DetailView::Pictures => {
+                    let Some(images) = self.images.value.as_ref() else {
+                        ui.spinner();
+                        return;
+                    };
                     if self.selected_image == String::default() {
                         // set selected to first image
-                        if let Some(img) = self.images.value.as_ref().unwrap().first() {
+                        if let Some(img) = images.first() {
                             img.image.clone_into(&mut self.selected_image);
                         }
                     }
@@ -617,7 +627,7 @@ impl View for Details {
                         .default_size(100.0)
                         .show(ui, |ui| {
                             ScrollArea::vertical().show(ui, |ui| {
-                                for image in self.images.value.as_ref().unwrap() {
+                                for image in images {
                                     if ui
                                         .add(Button::image(
                                             Image::new(image.thumbnail.to_owned())
@@ -805,17 +815,27 @@ impl View for Details {
                                 response.response_type = AddonResponseType::AddonName;
                             }
                             DepAction::SetIgnored(dir) => {
-                                self.dep_mutation.set(service.set_dep_ignored(dir));
+                                self.dep_mutation.set(
+                                    service
+                                        .detached(|s| async move { s.set_dep_ignored(dir).await }),
+                                );
                             }
                             DepAction::SetSatisfiedBy(dir, id) => {
-                                self.dep_mutation.set(service.set_dep_satisfied_by(dir, id));
+                                self.dep_mutation.set(service.detached(|s| async move {
+                                    s.set_dep_satisfied_by(dir, id).await
+                                }));
                             }
                             DepAction::Revoke(dir) => {
-                                self.dep_mutation.set(service.revoke_dep_override(dir));
+                                self.dep_mutation.set(
+                                    service.detached(|s| async move {
+                                        s.revoke_dep_override(dir).await
+                                    }),
+                                );
                             }
                             DepAction::InstallBatch(items) => {
-                                self.dep_mutation
-                                    .set(service.install_dep_suggestions(items));
+                                self.dep_mutation.set(service.detached(|s| async move {
+                                    s.install_dep_suggestions(items).await
+                                }));
                                 self.dep_mutation_was_install = true;
                             }
                         }
@@ -905,9 +925,13 @@ impl ResetView for Details {
                     return;
                 }
                 // re-get details for same addon
-                self.details.set(_service.get_addon_details(self.addon_id));
-                self.dep_view
-                    .set(_service.get_addon_dependency_view(self.addon_id));
+                let addon_id = self.addon_id;
+                self.details
+                    .set(_service.detached(|s| async move { s.get_addon_details(addon_id).await }));
+                self.dep_view.set(
+                    _service
+                        .detached(|s| async move { s.get_addon_dependency_view(addon_id).await }),
+                );
                 self.row_state.clear();
                 self.bb_description = None;
                 self.bb_changelog = None;

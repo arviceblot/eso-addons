@@ -23,11 +23,25 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     Addon,
+    #[sea_orm(
+        belongs_to = "super::addon_folders::Entity",
+        from = "Column::AddonFolderId",
+        to = "super::addon_folders::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    AddonFolders,
 }
 
 impl Related<super::addon::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Addon.def()
+    }
+}
+
+impl Related<super::addon_folders::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AddonFolders.def()
     }
 }
 

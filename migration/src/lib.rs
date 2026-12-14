@@ -10,6 +10,8 @@ mod m20240219_192429_add_addon_images;
 mod m20261010_000001_multiple_sources;
 mod m20261013_000001_child_table_indexes;
 mod m20261015_000001_multiple_addon_folders;
+mod m20261214_000001_cleanup_orphans;
+mod m20261214_000002_multi_folder_integrity;
 
 pub struct Migrator;
 
@@ -27,6 +29,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261010_000001_multiple_sources::Migration),
             Box::new(m20261013_000001_child_table_indexes::Migration),
             Box::new(m20261015_000001_multiple_addon_folders::Migration),
+            Box::new(m20261214_000001_cleanup_orphans::Migration),
+            Box::new(m20261214_000002_multi_folder_integrity::Migration),
         ]
     }
 }

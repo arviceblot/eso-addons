@@ -21,18 +21,36 @@ static DEPENDENCY_RE: LazyLock<Regex> =
 static METADATA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"## (.*): (.*)").unwrap());
 
 /// Replace a substring case-insensitively, preserving surrounding separator chars.
+///
+/// Matching walks char boundaries of the original string instead of using
+/// offsets from a lowercased copy, which can differ in byte length (e.g. `İ`
+/// lowercases to two code points).
 pub fn case_insensitive_replace(s: &str, target: &str, replacement: &str) -> String {
-    let lower = s.to_lowercase();
+    if target.is_empty() {
+        return s.to_string();
+    }
     let mut result = String::with_capacity(s.len());
     let mut last = 0;
+    let mut search_from = 0;
 
-    for m in lower.match_indices(target) {
-        let start = m.0;
+    while search_from < s.len() {
+        let found = s[search_from..]
+            .char_indices()
+            .map(|(offset, _)| search_from + offset)
+            .find(|start| {
+                s.get(*start..*start + target.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(target))
+            });
+        let Some(start) = found else {
+            break;
+        };
         let end = start + target.len();
         result.push_str(&s[last..start]);
         result.push_str(replacement);
         last = end;
+        search_from = end;
     }
+
     result.push_str(&s[last..]);
     result
 }
@@ -98,23 +116,6 @@ pub fn parse_manifest_file(path: &Path) -> Option<eso_addon_manifest::AddonManif
             None
         }
     }
-}
-
-/// Like [`parse_manifest_file`] but tries `.addon` first, then `.txt` variants.
-/// ESO prefers `.addon` manifest files over `.txt` when both exist.
-pub fn parse_full_manifest(
-    dir_path: &Path,
-    dir_name: &str,
-) -> Option<eso_addon_manifest::AddonManifest> {
-    // .addon takes precedence over .txt
-    let addon_path = dir_path.join(format!("{dir_name}.addon"));
-    let addon_lower = dir_path.join(format!("{}.addon", dir_name.to_lowercase()));
-    let txt_path = dir_path.join(format!("{dir_name}.txt"));
-    let txt_lower = dir_path.join(format!("{}.txt", dir_name.to_lowercase()));
-    parse_manifest_file(&addon_path)
-        .or_else(|| parse_manifest_file(&addon_lower))
-        .or_else(|| parse_manifest_file(&txt_path))
-        .or_else(|| parse_manifest_file(&txt_lower))
 }
 
 fn extract_dependency(dep: &str) -> Option<String> {
@@ -270,6 +271,17 @@ mod tests {
     fn test_detect_folder_label_custom_fallback() {
         // Path with no file_name component
         assert_eq!(detect_folder_label(Path::new("/")), "Custom");
+    }
+
+    #[test]
+    fn test_case_insensitive_replace_multibyte() {
+        // Lowercasing 'İ' changes byte length, so offsets from a lowercased
+        // copy cannot be used to slice the original.
+        assert_eq!(
+            case_insensitive_replace("/home/İuser/LIVE/AddOns", "live", "pts"),
+            "/home/İuser/pts/AddOns"
+        );
+        assert_eq!(case_insensitive_replace("abc", "", "-"), "abc");
     }
 
     #[test]

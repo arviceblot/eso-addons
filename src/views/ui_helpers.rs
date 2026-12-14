@@ -10,7 +10,6 @@ use eframe::{
 };
 use eso_addons_core::service::AddonService;
 use eso_addons_core::service::result::{AddonShowDetails, MissingDepView};
-use lazy_async_promise::{DirectCacheAccess, ImmediateValuePromise, ImmediateValueState};
 use strum_macros::EnumIter;
 
 #[derive(
@@ -81,29 +80,36 @@ pub enum ViewOpt {
     Quit,
 }
 
+/// A background task whose result is polled once per frame.
+///
+/// The future is spawned on the tokio runtime and reports through a oneshot
+/// channel; egui never blocks waiting for it.
 #[derive(Default)]
 pub struct PromisedValue<T: Send + 'static> {
-    promise: Option<ImmediateValuePromise<T>>,
+    receiver: Option<tokio::sync::oneshot::Receiver<Result<T, String>>>,
     pub value: Option<T>,
     error: Option<String>,
     handled: bool,
 }
 impl<T: Send + 'static> PromisedValue<T> {
     pub fn poll(&mut self) {
-        if self.promise.is_none() {
+        let Some(receiver) = self.receiver.as_mut() else {
             return;
-        }
-        let state = self.promise.as_mut().unwrap().poll_state_mut();
-        match state {
-            ImmediateValueState::Success(_) => {
-                self.value = state.take_value();
-                self.promise = None;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(value)) => {
+                self.value = Some(value);
+                self.receiver = None;
             }
-            ImmediateValueState::Error(e) => {
-                self.error = Some(format!("{}", **e));
-                self.promise = None;
+            Ok(Err(error)) => {
+                self.error = Some(error);
+                self.receiver = None;
             }
-            _ => {}
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.error = Some("background task was cancelled".to_string());
+                self.receiver = None;
+            }
         }
     }
     /// Poll and record any error on the service. Returns the error message so
@@ -116,17 +122,34 @@ impl<T: Send + 'static> PromisedValue<T> {
         }
         None
     }
-    pub fn set(&mut self, value_promise: ImmediateValuePromise<T>) {
-        self.promise = Some(value_promise);
+    /// Start a fallible background task.
+    pub fn set<F, E>(&mut self, future: F)
+    where
+        F: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = future.await.map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        self.receiver = Some(receiver);
         self.value = None;
         self.error = None;
         self.handled = false;
     }
+    /// Start a background task that cannot fail.
+    pub fn set_infallible<F>(&mut self, future: F)
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+    {
+        self.set(async move { Ok::<_, String>(future.await) });
+    }
     pub fn is_polling(&self) -> bool {
-        self.promise.is_some() && self.value.is_none()
+        self.receiver.is_some() && self.value.is_none()
     }
     pub fn is_ready(&self) -> bool {
-        self.promise.is_none() && self.value.is_some() && !self.handled
+        self.receiver.is_none() && self.value.is_some() && !self.handled
     }
     pub fn handle(&mut self) {
         self.handled = true;
@@ -216,6 +239,8 @@ pub enum AddonResponseType {
 pub struct AddonResponse {
     pub addon_id: i64,
     pub addon_ids: Vec<i64>,
+    /// Git repositories to pull (for UpdateMultiple).
+    pub git_repo_ids: Vec<i64>,
     pub author_name: String,
     pub response_type: AddonResponseType,
     pub missing_deps: Vec<MissingDepView>,
@@ -233,6 +258,7 @@ impl Default for AddonResponse {
         Self {
             addon_id: 0,
             addon_ids: vec![],
+            git_repo_ids: vec![],
             response_type: AddonResponseType::default(),
             author_name: "".to_string(),
             missing_deps: vec![],
@@ -244,13 +270,16 @@ impl Default for AddonResponse {
     }
 }
 pub struct AddonTable<'a> {
-    addons: &'a Vec<&'a AddonShowDetails>,
+    addons: &'a [AddonShowDetails],
+    /// Indices of the rows to show, in display order.
+    indices: &'a [usize],
     allow_install: bool,
 }
 impl<'a> AddonTable<'a> {
-    pub fn new(addons: &'a Vec<&'a AddonShowDetails>) -> Self {
+    pub fn new(addons: &'a [AddonShowDetails], indices: &'a [usize]) -> Self {
         Self {
             addons,
+            indices,
             allow_install: false,
         }
     }
@@ -261,10 +290,11 @@ impl<'a> AddonTable<'a> {
     pub fn ui(&self, ui: &mut egui::Ui, sort: &mut Sort, ascending: &mut bool) -> AddonResponse {
         let Self {
             addons,
+            indices,
             allow_install,
         } = *self;
         // let has_updateable = any(addons.iter(), |x| x.is_upgradable());
-        let num_rows = addons.len();
+        let num_rows = indices.len();
         let mut response = AddonResponse::default();
         // egui_extras' own scroll area has horizontal scrolling hardcoded off, so
         // wrap the table to provide a horizontal scrollbar once the columns can no
@@ -338,7 +368,7 @@ impl<'a> AddonTable<'a> {
                 })
                 .body(|body| {
                     body.rows(ROW_HEIGHT, num_rows, |mut row| {
-                        let addon = &addons[row.index()];
+                        let addon = &addons[indices[row.index()]];
 
                         row.col(|ui| {
                             if !allow_install {
@@ -657,7 +687,11 @@ pub enum InstalledAddonSource {
     /// Managed via ESOUI.com — supports Update and Remove
     Esoui { esoui_id: i64 },
     /// Managed via a Git repository — supports Pull and Remove
-    Git { git_addon_id: i64, url: String },
+    Git {
+        git_addon_id: i64,
+        repo_id: i64,
+        url: String,
+    },
     /// Manually installed with no remote source — supports Remove only
     Local { local_addon_id: i64 },
 }
@@ -724,11 +758,13 @@ fn source_badge(ui: &mut egui::Ui, source: &InstalledAddonSource) {
 
 /// Table for all installed addons regardless of source.
 pub struct InstalledAddonTable<'a> {
-    addons: &'a Vec<InstalledAddonRow>,
+    addons: &'a [InstalledAddonRow],
+    /// Indices of the rows to show, in display order.
+    indices: &'a [usize],
 }
 impl<'a> InstalledAddonTable<'a> {
-    pub fn new(addons: &'a Vec<InstalledAddonRow>) -> Self {
-        Self { addons }
+    pub fn new(addons: &'a [InstalledAddonRow], indices: &'a [usize]) -> Self {
+        Self { addons, indices }
     }
 
     pub fn ui(
@@ -737,7 +773,7 @@ impl<'a> InstalledAddonTable<'a> {
         sort: &mut InstalledSort,
         ascending: &mut bool,
     ) -> AddonResponse {
-        let num_rows = self.addons.len();
+        let num_rows = self.indices.len();
         let mut response = AddonResponse::default();
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -831,7 +867,7 @@ impl<'a> InstalledAddonTable<'a> {
                 })
                 .body(|body| {
                     body.rows(ROW_HEIGHT, num_rows, |mut row| {
-                        let addon = &self.addons[row.index()];
+                        let addon = &self.addons[self.indices[row.index()]];
 
                         // Action column: update/pull/promote only
                         row.col(|ui| {
@@ -860,8 +896,8 @@ impl<'a> InstalledAddonTable<'a> {
                                             InstalledAddonSource::Esoui { esoui_id } => {
                                                 (*esoui_id, AddonResponseType::CheckUpdate)
                                             }
-                                            InstalledAddonSource::Git { git_addon_id, .. } => {
-                                                (*git_addon_id, AddonResponseType::PullGitRepo)
+                                            InstalledAddonSource::Git { repo_id, .. } => {
+                                                (*repo_id, AddonResponseType::PullGitRepo)
                                             }
                                             InstalledAddonSource::Local { .. } => return,
                                         };

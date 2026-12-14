@@ -1,16 +1,16 @@
 use eframe::egui::{self, Layout, RichText};
 use eso_addons_core::service::result::{AddonDepOption, AddonMap, MissingDepView};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
 
 use super::View;
 use super::ui_helpers::{AddonResponse, AddonResponseType};
 
 #[derive(Default)]
 pub struct MissingDeps {
-    missing_deps: HashMap<String, MissingDepView>,
+    /// Ordered by dependency directory so the list does not jump around.
+    missing_deps: BTreeMap<String, MissingDepView>,
     addon_map: AddonMap,
-    rev_addon_map: HashMap<String, i64>,
+    rev_addon_map: BTreeMap<String, i64>,
 }
 impl MissingDeps {
     pub fn new() -> Self {
@@ -30,28 +30,46 @@ impl MissingDeps {
         self.addon_map = addon_map;
         self.rev_addon_map.clear();
         for (k, v) in self.addon_map.iter() {
-            self.rev_addon_map.insert((&v).to_string(), *k);
+            self.rev_addon_map.insert(v.to_string(), *k);
         }
     }
 
+    /// Replace the missing dependency list while keeping the user's choices
+    /// (ignore / satisfied-by) for entries that are still missing.
     pub fn set_deps(&mut self, deps: Vec<AddonDepOption>) {
-        self.missing_deps.clear();
+        let previous = std::mem::take(&mut self.missing_deps);
         for dep in deps.iter() {
-            let dep_view = match self.missing_deps.entry(dep.missing_dir.clone()) {
-                Entry::Occupied(o) => o.into_mut(),
-                Entry::Vacant(v) => {
-                    let missing_dep = MissingDepView::new(dep.required_by.clone());
-                    v.insert(missing_dep)
-                }
-            };
+            let dep_view = self
+                .missing_deps
+                .entry(dep.missing_dir.clone())
+                .or_insert_with(|| MissingDepView::new(dep.required_by.clone()));
             dep_view.missing_dir.clone_from(&dep.missing_dir);
+            dep_view.required_by.clone_from(&dep.required_by);
             if let Some(option_id) = dep.option_id {
-                dep_view
-                    .options
-                    .insert(option_id, dep.option_name.as_ref().unwrap().clone());
+                dep_view.options.insert(
+                    option_id,
+                    dep.option_name
+                        .clone()
+                        .unwrap_or_else(|| option_id.to_string()),
+                );
             }
-            // default to first option selected
-            dep_view.satisfied_by = dep_view.options.keys().next().copied();
+        }
+        for (missing_dir, old) in previous {
+            let Some(new) = self.missing_deps.get_mut(&missing_dir) else {
+                continue;
+            };
+            new.ignore = old.ignore;
+            if let Some(id) = old.satisfied_by
+                && new.options.contains_key(&id)
+            {
+                new.satisfied_by = Some(id);
+            }
+        }
+        // Default to the first option when the user has not chosen anything.
+        for dep_view in self.missing_deps.values_mut() {
+            if dep_view.satisfied_by.is_none() && !dep_view.ignore {
+                dep_view.satisfied_by = dep_view.options.keys().next().copied();
+            }
         }
     }
     fn install_new(&mut self) -> AddonResponse {

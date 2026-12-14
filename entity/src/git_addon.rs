@@ -24,6 +24,14 @@ pub struct Model {
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
+        belongs_to = "super::addon_folders::Entity",
+        from = "Column::AddonFolderId",
+        to = "super::addon_folders::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    AddonFolders,
+    #[sea_orm(
         belongs_to = "super::git_repo::Entity",
         from = "Column::GitRepoId",
         to = "super::git_repo::Column::Id",
@@ -33,6 +41,12 @@ pub enum Relation {
     GitRepo,
     #[sea_orm(has_one = "super::installed_git_addon::Entity")]
     InstalledGitAddon,
+}
+
+impl Related<super::addon_folders::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AddonFolders.def()
+    }
 }
 
 impl Related<super::git_repo::Entity> for Entity {

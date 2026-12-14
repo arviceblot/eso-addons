@@ -9,6 +9,9 @@ pub struct Author {
     author_name: String,
     addons: PromisedValue<Vec<AddonShowDetails>>,
     displayed_addons: Vec<AddonShowDetails>,
+    /// Row indices for the table, rebuilt only when the sort changes.
+    indices: Vec<usize>,
+    indices_key: Option<(Sort, bool)>,
     sort: Sort,
     prev_sort: Sort,
     ascending: bool,
@@ -20,6 +23,8 @@ impl Default for Author {
             author_name: String::default(),
             addons: PromisedValue::default(),
             displayed_addons: vec![],
+            indices: vec![],
+            indices_key: None,
             sort: Sort::Name,
             prev_sort: Sort::Id,
             ascending: Sort::Name.default_ascending(),
@@ -54,10 +59,21 @@ impl Author {
             self.displayed_addons = addons.to_vec();
         }
         super::ui_helpers::sort_addons(&mut self.displayed_addons, self.sort, self.ascending);
+        self.indices_key = None;
+    }
+
+    fn ensure_indices(&mut self) {
+        let key = (self.sort, self.ascending);
+        if self.indices_key == Some(key) {
+            return;
+        }
+        self.indices = (0..self.displayed_addons.len()).collect();
+        self.indices_key = Some(key);
     }
     fn get_addons(&mut self, service: &AddonService) {
+        let author = self.author_name.clone();
         self.addons
-            .set(service.get_addons_by_author(self.author_name.to_owned()));
+            .set(service.detached(|s| async move { s.get_addons_by_author(author).await }));
     }
 }
 impl View for Author {
@@ -99,13 +115,11 @@ impl View for Author {
             return response;
         }
 
+        self.ensure_indices();
         egui::CentralPanel::default().show(ui, |ui| {
-            let show_addons: Vec<&AddonShowDetails> = self.displayed_addons.iter().collect();
-            response = AddonTable::new(&show_addons).installable(true).ui(
-                ui,
-                &mut self.sort,
-                &mut self.ascending,
-            );
+            response = AddonTable::new(&self.displayed_addons, &self.indices)
+                .installable(true)
+                .ui(ui, &mut self.sort, &mut self.ascending);
         });
         response
     }

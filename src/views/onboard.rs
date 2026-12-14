@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Button, Layout, RichText};
 use eso_addons_core::{config::detect_addon_dir, service::AddonService};
-use lazy_async_promise::ImmediateValuePromise;
 use rfd::AsyncFileDialog;
 
 use crate::views::View;
@@ -33,8 +32,11 @@ impl Onboard {
                 self.folder_error = None;
                 self.pending_path = Some(PathBuf::from(path));
                 if let Some(pending) = self.pending_path.clone() {
-                    self.folder_update
-                        .set(service.update_active_folder_path(pending));
+                    self.folder_update.set(
+                        service.detached(
+                            |s| async move { s.update_active_folder_path(pending).await },
+                        ),
+                    );
                 }
             } else {
                 self.addon_dir_set = false;
@@ -52,7 +54,7 @@ impl Onboard {
         if self.folder_update.is_ready() {
             self.folder_update.handle();
             if let Some(path) = self.pending_path.take() {
-                service.config.addon_dir = path.clone();
+                service.update_config(|config| config.addon_dir = path.clone());
                 service.save_config();
                 service.set_cached_active_dir(Some(path));
             }
@@ -94,7 +96,7 @@ impl View for Onboard {
                     .clicked()
                 {
                     self.setup_done = true;
-                    service.config.onboard = false;
+                    service.update_config(|config| config.onboard = false);
                     service.save_config();
                 }
             });
@@ -113,23 +115,20 @@ impl View for Onboard {
             .button(RichText::new("Select ESO AddOn folder...").heading())
             .clicked()
         {
-            let promise = ImmediateValuePromise::new(async move {
+            self.addon_dir_dialog.set_infallible(async move {
                 let dialog = AsyncFileDialog::new()
                     .set_directory(detect_addon_dir())
                     .pick_folder()
                     .await;
-                if let Some(path) = dialog {
-                    return Ok(Some(path.path().to_string_lossy().to_string()));
-                }
-                Ok(None::<String>)
+                dialog.map(|path| path.path().to_string_lossy().to_string())
             });
-            self.addon_dir_dialog.set(promise);
         }
         ui.add_space(5.0);
+        let config = service.config();
         ui.label(
             self.pending_path
                 .as_ref()
-                .unwrap_or(&service.config.addon_dir)
+                .unwrap_or(&config.addon_dir)
                 .to_string_lossy(),
         );
         if let Some(err) = &self.folder_error {

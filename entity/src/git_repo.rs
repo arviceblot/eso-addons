@@ -7,18 +7,34 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(unique)]
+    #[sea_orm(unique_key = "idx_git_repo_url_folder")]
     pub url: String,
     pub branch: String,
     pub path: String,
     pub last_updated: Option<String>,
     pub created_at: String,
+    #[sea_orm(unique_key = "idx_git_repo_url_folder")]
+    pub addon_folder_id: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::addon_folders::Entity",
+        from = "Column::AddonFolderId",
+        to = "super::addon_folders::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    AddonFolders,
     #[sea_orm(has_many = "super::git_addon::Entity")]
     GitAddon,
+}
+
+impl Related<super::addon_folders::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AddonFolders.def()
+    }
 }
 
 impl Related<super::git_addon::Entity> for Entity {

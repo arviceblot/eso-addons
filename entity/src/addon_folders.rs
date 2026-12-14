@@ -15,6 +15,47 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+    #[sea_orm(has_many = "super::git_addon::Entity")]
+    GitAddon,
+    #[sea_orm(has_many = "super::git_repo::Entity")]
+    GitRepo,
+    #[sea_orm(has_many = "super::installed_addon::Entity")]
+    InstalledAddon,
+    #[sea_orm(has_many = "super::local_addon::Entity")]
+    LocalAddon,
+    #[sea_orm(has_many = "super::manual_dependency::Entity")]
+    ManualDependency,
+}
+
+impl Related<super::git_addon::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::GitAddon.def()
+    }
+}
+
+impl Related<super::git_repo::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::GitRepo.def()
+    }
+}
+
+impl Related<super::installed_addon::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::InstalledAddon.def()
+    }
+}
+
+impl Related<super::local_addon::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::LocalAddon.def()
+    }
+}
+
+impl Related<super::manual_dependency::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ManualDependency.def()
+    }
+}
 
 impl ActiveModelBehavior for ActiveModel {}

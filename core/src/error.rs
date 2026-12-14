@@ -4,20 +4,8 @@ use std::{io, path::PathBuf, process::ExitStatus};
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display("Unable to read configuration from {}: {}", path.display(), source))]
-    ReadConfiguration { source: io::Error, path: PathBuf },
-
     #[snafu(display("Unable to write result to {}: {}", path.display(), source))]
     WriteResult { source: io::Error, path: PathBuf },
-
-    #[snafu(display("Unable to load config at {}: {}", path.display(), source))]
-    ConfigLoad { source: io::Error, path: PathBuf },
-
-    #[snafu(display("Unable to parse config at {}: {}", path.display(), source))]
-    ConfigParse {
-        source: serde_json::Error,
-        path: PathBuf,
-    },
 
     #[snafu(display("Unable to serialize config at {}: {}", path.display(), source))]
     ConfigWriteFormat {
@@ -28,6 +16,21 @@ pub enum Error {
     #[snafu(display("Unable to write config at {}: {}", path.display(), source))]
     ConfigWrite { source: io::Error, path: PathBuf },
 
+    #[snafu(display("Unable to connect to the database: {}", source))]
+    DbConnect { source: sea_orm::DbErr },
+
+    #[snafu(display("Unable to run database migrations: {}", source))]
+    DbMigrate { source: sea_orm::DbErr },
+
+    #[snafu(display("Background task failed: {}", message))]
+    TaskJoin { message: String },
+
+    #[snafu(display("Unable to serialize data: {}", source))]
+    JsonSerialize { source: serde_json::Error },
+
+    #[snafu(display("Unable to parse data: {}", source))]
+    JsonDeserialize { source: serde_json::Error },
+
     #[snafu(display("DbGet error: {}", source))]
     DbGet { source: sea_orm::DbErr },
 
@@ -35,11 +38,6 @@ pub enum Error {
     DbPutError {
         source: sea_orm::DbErr,
         backtrace: Backtrace,
-    },
-
-    #[snafu(display("DbPut error but not NonRecordNotInserted"))]
-    NonRecordNotInserted {
-        // backtrace: Backtrace
     },
 
     #[snafu(display("DbDelete error: {}", source))]

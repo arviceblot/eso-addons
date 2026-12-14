@@ -3,38 +3,50 @@
 	"tasks": [
 		{
 			"type": "cargo",
-			"command": "install",
+			"command": "build",
+			"problemMatcher": [
+				"$rustc"
+			],
+			"label": "rust: cargo build",
+			"group": "build"
+		},
+		{
+			"type": "cargo",
+			"command": "test",
 			"args": [
-				"--path",
-				"${workspaceFolder}"
+				"--workspace",
+				"--all-targets",
+				"--all-features"
 			],
 			"problemMatcher": [
 				"$rustc"
 			],
-			"label": "rust: cargo install"
+			"label": "rust: cargo test",
+			"group": "test"
 		},
 		{
-			"label": "ui:dev",
-			"type": "shell",
-			// `dev` keeps running in the background
-			// ideally you should also configure a `problemMatcher`
-			// see https://code.visualstudio.com/docs/editor/tasks#_can-a-background-task-be-used-as-a-prelaunchtask-in-launchjson
-			"isBackground": true,
-			// change this to your `beforeDevCommand`:
-			"command": "npm",
+			"type": "cargo",
+			"command": "clippy",
 			"args": [
-				"run",
-				"dev"
-			]
+				"--workspace",
+				"--all-targets",
+				"--all-features",
+				"--",
+				"-D",
+				"warnings"
+			],
+			"problemMatcher": [
+				"$rustc"
+			],
+			"label": "rust: cargo clippy"
 		},
 		{
-			"label": "ui:build",
 			"type": "shell",
-			// change this to your `beforeBuildCommand`:
-			"command": "npm",
-			"args": [
-				"build"
-			]
+			"command": "./check.sh",
+			"problemMatcher": [
+				"$rustc"
+			],
+			"label": "rust: full check"
 		}
 	]
 }

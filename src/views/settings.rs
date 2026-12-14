@@ -1,12 +1,11 @@
 use std::collections::HashSet;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, Stroke, Visuals, Window};
 use eso_addons_core::config;
 use eso_addons_core::service::AddonService;
 use eso_addons_core::service::result::MinionBackupEntry;
-use lazy_async_promise::ImmediateValuePromise;
 use rfd::AsyncFileDialog;
 
 use crate::views::View;
@@ -66,7 +65,9 @@ impl Settings {
                 let update = self
                     .folder_update
                     .get_or_insert_with(PromisedValue::default);
-                update.set(service.update_active_folder_path(pending));
+                update.set(
+                    service.detached(|s| async move { s.update_active_folder_path(pending).await }),
+                );
             }
         }
 
@@ -87,7 +88,7 @@ impl Settings {
         {
             self.folder_update = None;
             if let Some(path) = self.pending_addon_path.take() {
-                service.config.addon_dir = path;
+                service.update_config(|config| config.addon_dir = path);
                 service.save_config();
             }
             response.response_type = AddonResponseType::AddonsChanged;
@@ -101,18 +102,14 @@ impl Settings {
                 if entries.is_empty() {
                     // No backups found; fall back to manual file dialog.
                     self.minion_scan = None;
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.minion_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .add_filter("zip", &["zip"])
                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                             .pick_file()
                             .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.minion_dialog.set(promise);
                 }
                 // If backups found, keep minion_scan so UI can show the selection list.
             }
@@ -125,16 +122,22 @@ impl Settings {
             self.minion_dialog.handle();
             let value = self.minion_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
+                let is_zip = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+                let mut promise = PromisedValue::<()>::default();
                 // If it's a zip file, use import_minion_backup; otherwise use the txt importer.
-                if path.to_lowercase().ends_with(".zip") {
-                    let mut promise = PromisedValue::<()>::default();
-                    promise.set(service.import_minion_backup(Path::new(path)));
-                    self.minion_import = Some(promise);
+                if is_zip {
+                    promise.set(
+                        service.detached(|s| async move { s.import_minion_backup(&path).await }),
+                    );
                 } else {
-                    let mut promise = PromisedValue::<()>::default();
-                    promise.set(service.import_minion_file(Path::new(path)));
-                    self.minion_import = Some(promise);
+                    promise.set(
+                        service.detached(|s| async move { s.import_minion_file(&path).await }),
+                    );
                 }
+                self.minion_import = Some(promise);
             }
             // Clear the scan state since we're no longer using it.
             self.minion_scan = None;
@@ -157,8 +160,9 @@ impl Settings {
             self.backup_dialog.handle();
             let value = self.backup_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.backup_data(PathBuf::from(path)));
+                promise.set(service.detached(|s| async move { s.backup_data(path).await }));
                 self.backup_process = Some(promise);
             }
         }
@@ -177,8 +181,9 @@ impl Settings {
             self.restore_dialog.handle();
             let value = self.restore_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.restore_backup(PathBuf::from(path)));
+                promise.set(service.detached(|s| async move { s.restore_backup(path).await }));
                 self.restore_process = Some(promise);
             }
         }
@@ -215,31 +220,34 @@ impl View for Settings {
         ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                if ui.selectable_label(service.config.style == config::Style::Light, RichText::new("☀ Light").heading()).clicked() {
-                    service.config.style = config::Style::Light;
+                let style = service.config().style.clone();
+                if ui.selectable_label(style == config::Style::Light, RichText::new("☀ Light").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::Light);
                     ctx.global_style_mut(|style| {
                         style.visuals = Visuals::light();
                     });
-                } else if ui.selectable_label(service.config.style == config::Style::Dark, RichText::new("🌙 Dark").heading()).clicked() {
-                    service.config.style = config::Style::Dark;
+                } else if ui.selectable_label(style == config::Style::Dark, RichText::new("🌙 Dark").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::Dark);
                     ctx.global_style_mut(|style| {
                         style.visuals = Visuals::dark();
                     });
-                } else if ui.selectable_label(service.config.style == config::Style::System, RichText::new("💻 System").heading()).clicked() {
-                    service.config.style = config::Style::System;
+                } else if ui.selectable_label(style == config::Style::System, RichText::new("💻 System").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::System);
                 }
                 ui.label("requires app restart to take effect")
             });
-            let mut updates_changed = false;
             ui.add_space(5.0);
-            egui::ComboBox::from_label("UI Scale").selected_text(format!("{:.2?}x", service.config.pixels_per_point)).show_ui(ui, |ui| {
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.0, "1.0x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.25, "1.25x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.5, "1.5x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 2.0, "2.0x").changed();
+            let mut pixels_per_point = service.config().pixels_per_point;
+            let mut pixels_changed = false;
+            egui::ComboBox::from_label("UI Scale").selected_text(format!("{:.2?}x", pixels_per_point)).show_ui(ui, |ui| {
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.0, "1.0x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.25, "1.25x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.5, "1.5x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 2.0, "2.0x").changed();
             });
-            if updates_changed {
-                ctx.set_pixels_per_point(service.config.pixels_per_point);
+            if pixels_changed {
+                service.update_config(|config| config.pixels_per_point = pixels_per_point);
+                ctx.set_pixels_per_point(pixels_per_point);
             }
             ui.add_space(5.0);
 
@@ -262,17 +270,13 @@ impl View for Settings {
                     // disabled button
                     ui.add_enabled(false, Button::new(RichText::new("🗁 Browse...").heading()));
                 } else if ui.button(RichText::new("🗁 Browse...").heading()).clicked() {
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.addon_dir_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .set_directory(addon_path)
                             .pick_folder()
                             .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.addon_dir_dialog.set(promise);
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(service.get_active_addon_dir_sync().to_string_lossy());
@@ -284,35 +288,37 @@ impl View for Settings {
 
             ui.label(RichText::new("Updates").heading());
             ui.add_space(5.0);
+            let mut draft = (*service.config()).clone();
+            let mut updates_changed = false;
             ui.horizontal(|ui| {
                 updates_changed |= ui
                     .checkbox(
-                        &mut service.config.update_on_launch,
+                        &mut draft.update_on_launch,
                         "Check for addon updates on launch",
                     )
                     .changed();
             });
             ui.horizontal(|ui| {
                 egui::ComboBox::from_label("TTC Region")
-                    .selected_text(format!("{:?}", service.config.ttc_region))
+                    .selected_text(format!("{:?}", draft.ttc_region))
                     .show_ui(ui, |ui| {
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::NA,
                                 "NA",
                             )
                             .changed();
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::EU,
                                 "EU",
                             )
                             .changed();
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::ALL,
                                 "All",
                             )
@@ -321,17 +327,14 @@ impl View for Settings {
             });
             ui.horizontal(|ui| {
                 updates_changed |= ui
-                    .checkbox(
-                        &mut service.config.update_ttc_pricetable,
-                        "Update TTC PriceTable",
-                    )
+                    .checkbox(&mut draft.update_ttc_pricetable, "Update TTC PriceTable")
                     .changed();
                 ui.label("(requires TamrielTradeCentre to be installed)");
             });
-            if service.config.update_ttc_pricetable && !ttc_installed {
+            if draft.update_ttc_pricetable && !ttc_installed {
                 install_warning(ui, &mut response, "TamrielTradeCentre", TTC_ADDON_ID);
             }
-            if let Some(last) = service.config.ttc_download_last {
+            if let Some(last) = draft.ttc_download_last {
                 ui.weak(format!(
                     "Last PriceTable download: {}",
                     last.format("%Y-%m-%d %H:%M UTC")
@@ -339,17 +342,14 @@ impl View for Settings {
             }
             ui.horizontal(|ui| {
                 updates_changed |= ui
-                    .checkbox(
-                        &mut service.config.update_hm_data,
-                        "Update HarvestMap data",
-                    )
+                    .checkbox(&mut draft.update_hm_data, "Update HarvestMap data")
                     .changed();
                 ui.label("(requires HarvestMap-Data to be installed)");
             });
-            if service.config.update_hm_data && !hm_installed {
+            if draft.update_hm_data && !hm_installed {
                 install_warning(ui, &mut response, "HarvestMap-Data", HM_DATA_ADDON_ID);
             }
-            if let Some(last) = service.config.hm_last_sync {
+            if let Some(last) = draft.hm_last_sync {
                 ui.weak(format!(
                     "Last HarvestMap sync: {}",
                     last.format("%Y-%m-%d %H:%M UTC")
@@ -360,7 +360,7 @@ impl View for Settings {
                     .add_enabled(
                         service.git_available,
                         egui::Checkbox::new(
-                            &mut service.config.pull_git_repositories,
+                            &mut draft.pull_git_repositories,
                             "Pull Git repositories",
                         ),
                     )
@@ -368,6 +368,7 @@ impl View for Settings {
                 ui.label("(requires Git to be available in PATH)");
             });
             if updates_changed {
+                service.update_config(|config| *config = draft);
                 service.save_config();
             }
             ui.add_space(5.0);
@@ -446,18 +447,14 @@ impl View for Settings {
                                 if ui.button("Browse...").clicked() {
                                     // Fallback: clear scan and open manual file dialog
                                     self.minion_scan = None;
-                                    let promise = ImmediateValuePromise::new(async move {
+                                    self.minion_dialog.set_infallible(async move {
                                         let dialog = AsyncFileDialog::new()
                                             .add_filter("zip", &["zip"])
                                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                                             .pick_file()
                                             .await;
-                                        if let Some(path) = dialog {
-                                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                                        }
-                                        Ok(None::<String>)
+                                        dialog.map(|path| path.path().to_string_lossy().to_string())
                                     });
-                                    self.minion_dialog.set(promise);
                                 }
                                 if ui.button("Import").clicked()
                                     && let Some(idx) = self.minion_selected
@@ -465,7 +462,7 @@ impl View for Settings {
                                 {
                                     let path = entries[idx].path.clone();
                                     let mut promise = PromisedValue::<()>::default();
-                                    promise.set(service.import_minion_backup(&path));
+                                    promise.set(service.detached(|s| async move { s.import_minion_backup(&path).await }));
                                     self.minion_import = Some(promise);
                                     self.minion_scan = None;
                                 }
@@ -486,7 +483,7 @@ impl View for Settings {
             {
                 // Trigger auto-scan
                 let mut promise = PromisedValue::<Vec<MinionBackupEntry>>::default();
-                promise.set(service.scan_minion_backups());
+                promise.set(service.detached(|s| async move { s.scan_minion_backups().await }));
                 self.minion_scan = Some(promise);
                 self.minion_selected = None;
             }
@@ -500,33 +497,25 @@ impl View for Settings {
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Backup").heading()).clicked() {
                     // open backup file dialog
-                    let promise = ImmediateValuePromise::new(async move {
-                    let dialog = AsyncFileDialog::new()
-                        .add_filter("json", &["json"])
-                        .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-                        .save_file()
-                        .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                    self.backup_dialog.set_infallible(async move {
+                        let dialog = AsyncFileDialog::new()
+                            .add_filter("json", &["json"])
+                            .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+                            .save_file()
+                            .await;
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.backup_dialog.set(promise);
                 }
                 if ui.button(RichText::new("Restore").heading()).clicked() {
                     // open restore file dialog
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.restore_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .add_filter("json", &["json"])
                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                             .pick_file()
                             .await;
-                            if let Some(path) = dialog {
-                                return Ok(Some(path.path().to_string_lossy().to_string()));
-                            }
-                            Ok(None::<String>)
-                        });
-                        self.restore_dialog.set(promise);
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
+                    });
                 }
                 ui.hyperlink_to("Logs", eso_addons_core::config::Config::default_config_dir().to_string_lossy());
             });
@@ -536,7 +525,7 @@ impl View for Settings {
             }
             else if ui.button(RichText::new("Clear Cache").heading()).clicked() {
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.clear_cache());
+                promise.set(service.detached(|s| async move { s.clear_cache().await }));
                 self.clear_cache = Some(promise);
             }
             ui.add_space(5.0);
