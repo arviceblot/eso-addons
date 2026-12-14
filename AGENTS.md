@@ -9,7 +9,7 @@ ESO Addon Manager — cross-platform GUI app (egui/eframe) for managing The Elde
 | Crate | Role |
 |---|---|
 | Root (`eso-addon-manager`) | Main GUI binary. Entrypoint `src/main.rs`. Views in `src/views/`. |
-| `core` (`eso-addons-core`) | Business logic: API client, addon service, config, DB access. `service/` is split by concern: `folders`, `scan`, `install`, `dependencies`, `library`, `maintenance`, `minion`, `backup`. |
+| `core` (`eso-addons-core`) | Business logic: API client, addon service, config, DB access. `service/` is split by concern: `folders`, `git`, `scan`, `install`, `dependencies`, `library`, `maintenance`, `minion`, `backup`, with shared helpers in `fs_util` and `result`. |
 | `entity` | **Generated** SeaORM entity structs. Do not edit by hand. |
 | `migration` | SeaORM SQLite migrations. Add new files here for schema changes. |
 | `bbcode` | BBCode tokenizer / parser / AST (library). |
@@ -60,7 +60,7 @@ CI does not need a database; core tests use in-memory SQLite.
 
 ## Pre-commit Hooks
 
-`.pre-commit-config.yaml` runs `cargo fmt`, `cargo check`, and `markdown-toc`. Install with `pre-commit install` or run manually with `pre-commit run --all-files`.
+`.pre-commit-config.yaml` runs `cargo fmt`, `cargo check`, `markdown-toc`, and the standard trailing-whitespace / end-of-file / YAML checks. Install with `pre-commit install` or run manually with `pre-commit run --all-files`.
 
 ## AppImage Build (Linux releases)
 
