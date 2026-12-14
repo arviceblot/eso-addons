@@ -1,18 +1,20 @@
 use std::collections::HashSet;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, Stroke, Visuals, Window};
 use eso_addons_core::config;
 use eso_addons_core::service::AddonService;
+use eso_addons_core::service::fs_util::{detect_folder_label, suggest_alternate_game_path};
 use eso_addons_core::service::result::MinionBackupEntry;
-use lazy_async_promise::ImmediateValuePromise;
 use rfd::AsyncFileDialog;
 
 use crate::views::View;
 use crate::{REPO, VERSION};
 
-use super::ui_helpers::{AddonResponse, AddonResponseType, InstalledAddonSource, PromisedValue};
+use super::ui_helpers::{
+    AddonResponse, AddonResponseType, InstalledAddonSource, PromisedValue, truncate_path_display,
+};
 
 /// TamrielTradeCentre addon id, required for the TTC PriceTable update.
 const TTC_ADDON_ID: i64 = 1245;
@@ -23,7 +25,18 @@ const HM_DATA_ADDON_ID: i64 = 3034;
 pub struct Settings {
     // opened_file: Option<PathBuf>,
     addon_dir_dialog: PromisedValue<Option<String>>,
-    clear_addons: Option<PromisedValue<()>>,
+    folder_update: Option<PromisedValue<()>>,
+    pending_addon_path: Option<PathBuf>,
+
+    // Add addon folder: button -> inline form
+    add_folder_dialog: PromisedValue<Option<String>>,
+    /// Whether the "Add Folder" inline form is expanded
+    add_folder_expanded: bool,
+    /// Text input buffer for the folder label
+    add_folder_label_input: String,
+    /// Path selected by the dialog (set before submitting)
+    add_folder_path: Option<String>,
+    add_folder_result: PromisedValue<i64>,
 
     // Minion import: scan -> select -> import
     minion_dialog: PromisedValue<Option<String>>,
@@ -46,6 +59,11 @@ impl Settings {
         self.installed_ids = ids;
     }
 
+    /// Whether the add-folder workflow still has background work in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.add_folder_dialog.is_polling() || self.add_folder_result.is_polling()
+    }
+
     fn poll(&mut self, service: &mut AddonService) -> AddonResponse {
         let mut response = AddonResponse::default();
 
@@ -58,21 +76,66 @@ impl Settings {
             self.addon_dir_dialog.handle();
             let value = self.addon_dir_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
-                service.config.addon_dir = PathBuf::from(path);
-                service.save_config();
-                // unmanage all installed addons
-                let mut promise = PromisedValue::<()>::default();
-                promise.set(service.clear_installed());
-                self.clear_addons = Some(promise);
+                // Point the active folder at the chosen path; config is
+                // updated once the database write succeeds.
+                let pending = PathBuf::from(path);
+                self.pending_addon_path = Some(pending.clone());
+                let update = self
+                    .folder_update
+                    .get_or_insert_with(PromisedValue::default);
+                update.set(
+                    service.detached(|s| async move { s.update_active_folder_path(pending).await }),
+                );
             }
         }
 
-        if let Some(clear_addons) = self.clear_addons.as_mut() {
-            clear_addons.poll_recording(service, "Clearing installed addons");
-            if clear_addons.is_ready() {
-                self.clear_addons = None;
-                response.response_type = AddonResponseType::AddonsChanged;
+        // Once the folder registry is updated, refresh the addon views.
+        let update_failed = self
+            .folder_update
+            .as_mut()
+            .and_then(|update| update.poll_recording(service, "Updating addon folder"))
+            .is_some();
+        if update_failed {
+            self.folder_update = None;
+            self.pending_addon_path = None;
+        }
+        if self
+            .folder_update
+            .as_ref()
+            .is_some_and(|update| update.is_ready())
+        {
+            self.folder_update = None;
+            if let Some(path) = self.pending_addon_path.take() {
+                service.update_config(|config| config.addon_dir = path);
+                service.save_config();
             }
+            response.response_type = AddonResponseType::AddonsChanged;
+        }
+
+        // poll add folder dialog
+        self.add_folder_dialog
+            .poll_recording(service, "Selecting addon folder");
+        if self.add_folder_dialog.is_ready() {
+            self.add_folder_dialog.handle();
+            // Store selected path and auto-detect label if input is empty
+            if let Some(Some(path)) = self.add_folder_dialog.value.as_ref() {
+                self.add_folder_path = Some(path.clone());
+                if self.add_folder_label_input.is_empty() {
+                    self.add_folder_label_input = detect_folder_label(&PathBuf::from(path));
+                }
+            }
+        }
+
+        // poll add folder result
+        self.add_folder_result
+            .poll_recording(service, "Adding addon folder");
+        if self.add_folder_result.is_ready() {
+            self.add_folder_result.handle();
+            // Collapse form and clear state
+            self.add_folder_expanded = false;
+            self.add_folder_label_input.clear();
+            self.add_folder_path = None;
+            response.response_type = AddonResponseType::FoldersChanged;
         }
 
         // poll minion scan (auto-discovery)
@@ -83,18 +146,14 @@ impl Settings {
                 if entries.is_empty() {
                     // No backups found; fall back to manual file dialog.
                     self.minion_scan = None;
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.minion_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .add_filter("zip", &["zip"])
                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                             .pick_file()
                             .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.minion_dialog.set(promise);
                 }
                 // If backups found, keep minion_scan so UI can show the selection list.
             }
@@ -107,16 +166,22 @@ impl Settings {
             self.minion_dialog.handle();
             let value = self.minion_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
+                let is_zip = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+                let mut promise = PromisedValue::<()>::default();
                 // If it's a zip file, use import_minion_backup; otherwise use the txt importer.
-                if path.to_lowercase().ends_with(".zip") {
-                    let mut promise = PromisedValue::<()>::default();
-                    promise.set(service.import_minion_backup(Path::new(path)));
-                    self.minion_import = Some(promise);
+                if is_zip {
+                    promise.set(
+                        service.detached(|s| async move { s.import_minion_backup(&path).await }),
+                    );
                 } else {
-                    let mut promise = PromisedValue::<()>::default();
-                    promise.set(service.import_minion_file(Path::new(path)));
-                    self.minion_import = Some(promise);
+                    promise.set(
+                        service.detached(|s| async move { s.import_minion_file(&path).await }),
+                    );
                 }
+                self.minion_import = Some(promise);
             }
             // Clear the scan state since we're no longer using it.
             self.minion_scan = None;
@@ -139,8 +204,9 @@ impl Settings {
             self.backup_dialog.handle();
             let value = self.backup_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.backup_data(PathBuf::from(path)));
+                promise.set(service.detached(|s| async move { s.backup_data(path).await }));
                 self.backup_process = Some(promise);
             }
         }
@@ -159,8 +225,9 @@ impl Settings {
             self.restore_dialog.handle();
             let value = self.restore_dialog.value.as_ref().unwrap();
             if let Some(path) = value {
+                let path = PathBuf::from(path);
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.restore_backup(PathBuf::from(path)));
+                promise.set(service.detached(|s| async move { s.restore_backup(path).await }));
                 self.restore_process = Some(promise);
             }
         }
@@ -192,36 +259,40 @@ impl View for Settings {
         service: &mut AddonService,
     ) -> AddonResponse {
         let mut response = self.poll(service);
+        let browse_suggested = suggest_alternate_game_path(&service.get_active_addon_dir_sync());
         let ttc_installed = self.installed_ids.contains(&TTC_ADDON_ID);
         let hm_installed = self.installed_ids.contains(&HM_DATA_ADDON_ID);
         ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                if ui.selectable_label(service.config.style == config::Style::Light, RichText::new("☀ Light").heading()).clicked() {
-                    service.config.style = config::Style::Light;
+                let style = service.config().style.clone();
+                if ui.selectable_label(style == config::Style::Light, RichText::new("☀ Light").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::Light);
                     ctx.global_style_mut(|style| {
                         style.visuals = Visuals::light();
                     });
-                } else if ui.selectable_label(service.config.style == config::Style::Dark, RichText::new("🌙 Dark").heading()).clicked() {
-                    service.config.style = config::Style::Dark;
+                } else if ui.selectable_label(style == config::Style::Dark, RichText::new("🌙 Dark").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::Dark);
                     ctx.global_style_mut(|style| {
                         style.visuals = Visuals::dark();
                     });
-                } else if ui.selectable_label(service.config.style == config::Style::System, RichText::new("💻 System").heading()).clicked() {
-                    service.config.style = config::Style::System;
+                } else if ui.selectable_label(style == config::Style::System, RichText::new("💻 System").heading()).clicked() {
+                    service.update_config(|config| config.style = config::Style::System);
                 }
                 ui.label("requires app restart to take effect")
             });
-            let mut updates_changed = false;
             ui.add_space(5.0);
-            egui::ComboBox::from_label("UI Scale").selected_text(format!("{:.2?}x", service.config.pixels_per_point)).show_ui(ui, |ui| {
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.0, "1.0x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.25, "1.25x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 1.5, "1.5x").changed();
-                updates_changed |= ui.selectable_value(&mut service.config.pixels_per_point, 2.0, "2.0x").changed();
+            let mut pixels_per_point = service.config().pixels_per_point;
+            let mut pixels_changed = false;
+            egui::ComboBox::from_label("UI Scale").selected_text(format!("{:.2?}x", pixels_per_point)).show_ui(ui, |ui| {
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.0, "1.0x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.25, "1.25x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 1.5, "1.5x").changed();
+                pixels_changed |= ui.selectable_value(&mut pixels_per_point, 2.0, "2.0x").changed();
             });
-            if updates_changed {
-                ctx.set_pixels_per_point(service.config.pixels_per_point);
+            if pixels_changed {
+                service.update_config(|config| config.pixels_per_point = pixels_per_point);
+                ctx.set_pixels_per_point(pixels_per_point);
             }
             ui.add_space(5.0);
 
@@ -232,69 +303,127 @@ impl View for Settings {
                 ui.label(RichText::new("ℹ NOTE").strong());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        format!("Changing the addon folder will not move any previously installed addons! Any previously tracked addons will become unmanaged even if the folder is changed back.{}", if env::var("container").is_ok() { " Ensure the flatpak has permission for the chosen directory!"} else {""}),
+                        format!("Changing the addon folder will not move any previously installed addons! Any previously tracked addons will become unmanaged even if the folder is changed back. Use the folder selector in the sidebar to switch between folders.{}", if env::var("container").is_ok() { " Ensure the flatpak has permission for the chosen directory!"} else {""}),
                     );
                 });
             });
 
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                let addon_path = service.get_addon_dir();
+                let addon_path = service.get_active_addon_dir_sync();
                 if self.addon_dir_dialog.is_polling() {
                     // disabled button
                     ui.add_enabled(false, Button::new(RichText::new("🗁 Browse...").heading()));
                 } else if ui.button(RichText::new("🗁 Browse...").heading()).clicked() {
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.addon_dir_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .set_directory(addon_path)
                             .pick_folder()
                             .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.addon_dir_dialog.set(promise);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(service.get_addon_dir().to_string_lossy());
+                    ui.label(service.get_active_addon_dir_sync().to_string_lossy());
                 });
             });
+            ui.add_space(5.0);
+            if !self.add_folder_expanded {
+                if ui
+                    .button(RichText::new("➕ Add Folder").heading())
+                    .clicked()
+                {
+                    self.add_folder_expanded = true;
+                    self.add_folder_label_input.clear();
+                    self.add_folder_path = None;
+                }
+            } else {
+                // Inline form for adding a folder
+                ui.horizontal(|ui| {
+                    ui.label("Label:");
+                    ui.text_edit_singleline(&mut self.add_folder_label_input);
+                });
+                ui.horizontal(|ui| {
+                    if let Some(ref path) = self.add_folder_path {
+                        ui.label(RichText::new(truncate_path_display(path)).weak());
+                    } else {
+                        ui.label(RichText::new("No folder selected").weak());
+                    }
+                    if ui.button("🗁 Browse").clicked() {
+                        let suggested = browse_suggested;
+                        self.add_folder_dialog.set_infallible(async move {
+                            let dialog = AsyncFileDialog::new().set_title("Select addon folder");
+                            let dialog = if let Some(suggested) = suggested {
+                                dialog.set_directory(&suggested)
+                            } else {
+                                dialog
+                            };
+                            dialog
+                                .pick_folder()
+                                .await
+                                .map(|path| path.path().to_string_lossy().to_string())
+                        });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label_ok = !self.add_folder_label_input.trim().is_empty();
+                    let path_ok = self.add_folder_path.is_some();
+                    if ui
+                        .add_enabled(label_ok && path_ok, Button::new("Confirm"))
+                        .clicked()
+                    {
+                        let label = self.add_folder_label_input.trim().to_string();
+                        let path = self.add_folder_path.clone().expect(
+                            "add_folder_path should be Some; button is only enabled when path is set",
+                        );
+                        self.add_folder_result.set(service.detached(|s| async move {
+                            s.add_addon_folder(label, PathBuf::from(path)).await
+                        }));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.add_folder_expanded = false;
+                        self.add_folder_label_input.clear();
+                        self.add_folder_path = None;
+                    }
+                });
+            }
             ui.add_space(5.0);
             ui.separator();
             ui.add_space(5.0);
 
             ui.label(RichText::new("Updates").heading());
             ui.add_space(5.0);
+            let mut draft = (*service.config()).clone();
+            let mut updates_changed = false;
             ui.horizontal(|ui| {
                 updates_changed |= ui
                     .checkbox(
-                        &mut service.config.update_on_launch,
+                        &mut draft.update_on_launch,
                         "Check for addon updates on launch",
                     )
                     .changed();
             });
             ui.horizontal(|ui| {
                 egui::ComboBox::from_label("TTC Region")
-                    .selected_text(format!("{:?}", service.config.ttc_region))
+                    .selected_text(format!("{:?}", draft.ttc_region))
                     .show_ui(ui, |ui| {
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::NA,
                                 "NA",
                             )
                             .changed();
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::EU,
                                 "EU",
                             )
                             .changed();
                         updates_changed |= ui
                             .selectable_value(
-                                &mut service.config.ttc_region,
+                                &mut draft.ttc_region,
                                 config::TTCRegion::ALL,
                                 "All",
                             )
@@ -303,17 +432,14 @@ impl View for Settings {
             });
             ui.horizontal(|ui| {
                 updates_changed |= ui
-                    .checkbox(
-                        &mut service.config.update_ttc_pricetable,
-                        "Update TTC PriceTable",
-                    )
+                    .checkbox(&mut draft.update_ttc_pricetable, "Update TTC PriceTable")
                     .changed();
                 ui.label("(requires TamrielTradeCentre to be installed)");
             });
-            if service.config.update_ttc_pricetable && !ttc_installed {
+            if draft.update_ttc_pricetable && !ttc_installed {
                 install_warning(ui, &mut response, "TamrielTradeCentre", TTC_ADDON_ID);
             }
-            if let Some(last) = service.config.ttc_download_last {
+            if let Some(last) = draft.ttc_download_last {
                 ui.weak(format!(
                     "Last PriceTable download: {}",
                     last.format("%Y-%m-%d %H:%M UTC")
@@ -321,17 +447,14 @@ impl View for Settings {
             }
             ui.horizontal(|ui| {
                 updates_changed |= ui
-                    .checkbox(
-                        &mut service.config.update_hm_data,
-                        "Update HarvestMap data",
-                    )
+                    .checkbox(&mut draft.update_hm_data, "Update HarvestMap data")
                     .changed();
                 ui.label("(requires HarvestMap-Data to be installed)");
             });
-            if service.config.update_hm_data && !hm_installed {
+            if draft.update_hm_data && !hm_installed {
                 install_warning(ui, &mut response, "HarvestMap-Data", HM_DATA_ADDON_ID);
             }
-            if let Some(last) = service.config.hm_last_sync {
+            if let Some(last) = draft.hm_last_sync {
                 ui.weak(format!(
                     "Last HarvestMap sync: {}",
                     last.format("%Y-%m-%d %H:%M UTC")
@@ -342,7 +465,7 @@ impl View for Settings {
                     .add_enabled(
                         service.git_available,
                         egui::Checkbox::new(
-                            &mut service.config.pull_git_repositories,
+                            &mut draft.pull_git_repositories,
                             "Pull Git repositories",
                         ),
                     )
@@ -350,6 +473,7 @@ impl View for Settings {
                 ui.label("(requires Git to be available in PATH)");
             });
             if updates_changed {
+                service.update_config(|config| *config = draft);
                 service.save_config();
             }
             ui.add_space(5.0);
@@ -428,18 +552,14 @@ impl View for Settings {
                                 if ui.button("Browse...").clicked() {
                                     // Fallback: clear scan and open manual file dialog
                                     self.minion_scan = None;
-                                    let promise = ImmediateValuePromise::new(async move {
+                                    self.minion_dialog.set_infallible(async move {
                                         let dialog = AsyncFileDialog::new()
                                             .add_filter("zip", &["zip"])
                                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                                             .pick_file()
                                             .await;
-                                        if let Some(path) = dialog {
-                                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                                        }
-                                        Ok(None::<String>)
+                                        dialog.map(|path| path.path().to_string_lossy().to_string())
                                     });
-                                    self.minion_dialog.set(promise);
                                 }
                                 if ui.button("Import").clicked()
                                     && let Some(idx) = self.minion_selected
@@ -447,7 +567,7 @@ impl View for Settings {
                                 {
                                     let path = entries[idx].path.clone();
                                     let mut promise = PromisedValue::<()>::default();
-                                    promise.set(service.import_minion_backup(&path));
+                                    promise.set(service.detached(|s| async move { s.import_minion_backup(&path).await }));
                                     self.minion_import = Some(promise);
                                     self.minion_scan = None;
                                 }
@@ -468,7 +588,7 @@ impl View for Settings {
             {
                 // Trigger auto-scan
                 let mut promise = PromisedValue::<Vec<MinionBackupEntry>>::default();
-                promise.set(service.scan_minion_backups());
+                promise.set(service.detached(|s| async move { s.scan_minion_backups().await }));
                 self.minion_scan = Some(promise);
                 self.minion_selected = None;
             }
@@ -482,33 +602,25 @@ impl View for Settings {
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Backup").heading()).clicked() {
                     // open backup file dialog
-                    let promise = ImmediateValuePromise::new(async move {
-                    let dialog = AsyncFileDialog::new()
-                        .add_filter("json", &["json"])
-                        .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-                        .save_file()
-                        .await;
-                        if let Some(path) = dialog {
-                            return Ok(Some(path.path().to_string_lossy().to_string()));
-                        }
-                        Ok(None::<String>)
+                    self.backup_dialog.set_infallible(async move {
+                        let dialog = AsyncFileDialog::new()
+                            .add_filter("json", &["json"])
+                            .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+                            .save_file()
+                            .await;
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
                     });
-                    self.backup_dialog.set(promise);
                 }
                 if ui.button(RichText::new("Restore").heading()).clicked() {
                     // open restore file dialog
-                    let promise = ImmediateValuePromise::new(async move {
+                    self.restore_dialog.set_infallible(async move {
                         let dialog = AsyncFileDialog::new()
                             .add_filter("json", &["json"])
                             .set_directory(env::home_dir().unwrap_or_else(|| PathBuf::from(".")))
                             .pick_file()
                             .await;
-                            if let Some(path) = dialog {
-                                return Ok(Some(path.path().to_string_lossy().to_string()));
-                            }
-                            Ok(None::<String>)
-                        });
-                        self.restore_dialog.set(promise);
+                        dialog.map(|path| path.path().to_string_lossy().to_string())
+                    });
                 }
                 ui.hyperlink_to("Logs", eso_addons_core::config::Config::default_config_dir().to_string_lossy());
             });
@@ -518,7 +630,7 @@ impl View for Settings {
             }
             else if ui.button(RichText::new("Clear Cache").heading()).clicked() {
                 let mut promise = PromisedValue::<()>::default();
-                promise.set(service.clear_cache());
+                promise.set(service.detached(|s| async move { s.clear_cache().await }));
                 self.clear_cache = Some(promise);
             }
             ui.add_space(5.0);

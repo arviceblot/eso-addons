@@ -7,19 +7,35 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(unique)]
+    #[sea_orm(unique_key = "idx_local_addon_dir_folder")]
     pub directory: String,
     pub title: String,
     pub author: Option<String>,
     pub version: Option<String>,
     pub add_on_version: Option<i64>,
     pub description: Option<String>,
+    #[sea_orm(unique_key = "idx_local_addon_dir_folder")]
+    pub addon_folder_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::addon_folders::Entity",
+        from = "Column::AddonFolderId",
+        to = "super::addon_folders::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    AddonFolders,
     #[sea_orm(has_one = "super::installed_local_addon::Entity")]
     InstalledLocalAddon,
+}
+
+impl Related<super::addon_folders::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AddonFolders.def()
+    }
 }
 
 impl Related<super::installed_local_addon::Entity> for Entity {

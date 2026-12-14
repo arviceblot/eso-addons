@@ -13,10 +13,7 @@ dirs = "7.0.0"
 regex = "1.12.3"
 tempfile = "3.27.0"
 futures = "0.3"
-requestty = "0.6.3"
-colored = "3"
 walkdir = "2"
-toml = "1.1.2"
 reqwest = { version = "0.13.3", default-features = false, features = [
     "http2",
     "gzip",
@@ -36,7 +33,6 @@ migration = { path = "../migration" }
 entity = { path = "../entity" }
 tracing = "0.1.44"
 chrono = "0.4.45"
-lazy_async_promise = "0.6.0"
 md-5 = "0.11.0"
 version-compare = "0.2.1"
 eso_addon_manifest = "0.1.6"

@@ -73,6 +73,45 @@ pub(super) fn pull_repository(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Upstream state of a repository, from the local point of view.
+#[derive(Debug, Default, Clone)]
+pub(super) struct RemoteStatus {
+    /// Commits on the upstream branch that are not in HEAD.
+    pub behind: u64,
+    /// Short hash of the upstream commit, when an upstream is configured.
+    pub upstream: Option<String>,
+}
+
+/// Fetch the repository and compare HEAD with its upstream branch.
+///
+/// Repositories without a remote or upstream are reported as up to date.
+/// A fetch failure (e.g. offline) is returned as an error.
+pub(super) fn remote_status(path: &Path) -> Result<RemoteStatus> {
+    let remotes = git_success(path, &["remote"])?;
+    if String::from_utf8_lossy(&remotes.stdout).trim().is_empty() {
+        return Ok(RemoteStatus::default());
+    }
+
+    git_success(path, &["fetch", "--quiet", "--prune"])?;
+
+    let upstream = git_output(path, &["rev-parse", "--short", "@{upstream}"])?;
+    if !upstream.status.success() {
+        return Ok(RemoteStatus::default());
+    }
+    let upstream = String::from_utf8_lossy(&upstream.stdout).trim().to_string();
+
+    let behind = git_success(path, &["rev-list", "--count", "HEAD..@{upstream}"])?;
+    let behind = String::from_utf8_lossy(&behind.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    Ok(RemoteStatus {
+        behind,
+        upstream: Some(upstream),
+    })
+}
+
 /// Get the URL of the default remote (origin).
 pub(super) fn get_remote_url(path: &Path) -> Result<String> {
     let output = git_success(path, &["remote", "get-url", "origin"])?;

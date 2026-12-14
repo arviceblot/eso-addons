@@ -2,15 +2,13 @@
 
 use dotenv::dotenv;
 use eframe::egui::{self, RichText, Visuals, vec2};
+use entity::addon_folders;
 use eso_addons_core::config;
 use eso_addons_core::service::AddonService;
-use eso_addons_core::service::result::{
-    AddonDepOption, AddonShowDetails, GitAddonResult, LocalAddonResult, ManifestAddonDetails,
-    UpdateResult,
-};
-use lazy_async_promise::{ImmediateValuePromise, ImmediateValueState};
+use eso_addons_core::service::result::{AddonDepOption, AddonScanResult, ManifestAddonDetails};
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::log::info;
@@ -36,6 +34,8 @@ const APP_NAME: &str = "ESO Addon Manager";
 pub const REPO: Option<&str> = option_env!("CARGO_PKG_REPOSITORY");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Detect a human-readable label for an addon folder based on its path.
+/// Heuristics: case-insensitive "live" → "Live", "pts" → "PTS", basename fallback.
 #[tokio::main]
 async fn main() -> Result<(), eframe::Error> {
     dotenv().ok();
@@ -68,7 +68,19 @@ async fn main() -> Result<(), eframe::Error> {
     options.viewport.icon = Some(Arc::new(icon));
 
     // create service outside app
-    let service = AddonService::new().await;
+    let service = match AddonService::new().await {
+        Ok(service) => service,
+        Err(err) => {
+            let message = format!("Failed to start {APP_NAME}: {err}");
+            tracing::error!("{message}");
+            let _ = rfd::MessageDialog::new()
+                .set_title(APP_NAME)
+                .set_description(&message)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(1);
+        }
+    };
 
     eframe::run_native(
         APP_NAME,
@@ -84,8 +96,7 @@ async fn main() -> Result<(), eframe::Error> {
 struct EamApp {
     /// The correct active view
     view: ViewOpt,
-    /// Previous view, stored really only to compare against view change
-    prev_view: ViewOpt,
+
     /// View history, probably assumes first item is ViewOpt::Root
     view_stack: Vec<ViewOpt>,
     /// Views
@@ -103,15 +114,12 @@ struct EamApp {
     remove: PromisedValue<()>,
     update_one: HashMap<i64, PromisedValue<()>>,
     install_one: HashMap<i64, PromisedValue<()>>,
-    installed_addons: PromisedValue<Vec<AddonShowDetails>>,
-    update: PromisedValue<UpdateResult>,
+    /// Combined result of the single addon scan (ESOUI, local and Git).
+    scan: PromisedValue<AddonScanResult>,
+    update: PromisedValue<()>,
     ttc_pricetable: PromisedValue<config::TtcConfigUpdate>,
-    hm_data: Option<ImmediateValuePromise<config::HmConfigUpdate>>,
+    hm_data: Option<PromisedValue<config::HmConfigUpdate>>,
     git_pull: PromisedValue<()>,
-    /// Scan results for local addons
-    scan_local: PromisedValue<Vec<LocalAddonResult>>,
-    /// Scan results for git addons
-    scan_git: PromisedValue<Vec<GitAddonResult>>,
     missing_deps: PromisedValue<Vec<AddonDepOption>>,
     install_missing_deps: PromisedValue<()>,
     /// Only auto-nav to MissingDeps when newly discovered, not on every refresh.
@@ -119,6 +127,13 @@ struct EamApp {
     /// Report once the GUI is up and exit; set by ESO_ADDONS_SMOKE_TEST.
     smoke_test: bool,
     smoke_reported: bool,
+    /// Set once the first scan produced data, so later scans don't block the UI.
+    initial_scan_done: bool,
+    /// Addon folder management
+    addon_folders: PromisedValue<Vec<addon_folders::Model>>,
+    set_default_folder: PromisedValue<()>,
+    remove_folder: PromisedValue<()>,
+    folder_to_remove: Option<i64>,
 }
 
 impl EamApp {
@@ -128,14 +143,11 @@ impl EamApp {
         // Use the cc.gl (a glow::Context) to create graphics shaders and buffers that you can use
         // for e.g. egui::PaintCallback.
 
-        // force repaint every 1 second for installs/updates
-        cc.egui_ctx.request_repaint_after(Duration::new(1, 0));
-
         cc.egui_ctx
-            .set_pixels_per_point(service.config.pixels_per_point);
+            .set_pixels_per_point(service.config().pixels_per_point);
 
         // set theme based on save config
-        let style = match service.config.style {
+        let style = match service.config().style.clone() {
             config::Style::Light => Some(Visuals::light()),
             config::Style::Dark => Some(Visuals::dark()),
             config::Style::System => None,
@@ -150,7 +162,6 @@ impl EamApp {
 
         let mut app = Self {
             view: ViewOpt::Installed,
-            prev_view: ViewOpt::Root,
             view_stack: vec![ViewOpt::Root],
             installed_view: Installed::new(),
             search: Search::new(),
@@ -164,34 +175,44 @@ impl EamApp {
             remove: PromisedValue::default(),
             update_one: HashMap::new(),
             install_one: HashMap::new(),
-            installed_addons: PromisedValue::default(),
+            scan: PromisedValue::default(),
             update: PromisedValue::default(),
             ttc_pricetable: PromisedValue::default(),
             hm_data: None,
             git_pull: PromisedValue::default(),
-            scan_local: PromisedValue::default(),
-            scan_git: PromisedValue::default(),
             missing_deps: PromisedValue::default(),
             install_missing_deps: PromisedValue::default(),
             had_missing_deps: false,
             smoke_test: std::env::var_os("ESO_ADDONS_SMOKE_TEST").is_some(),
             smoke_reported: false,
+            initial_scan_done: false,
+            addon_folders: PromisedValue::default(),
+            set_default_folder: PromisedValue::default(),
+            remove_folder: PromisedValue::default(),
+            folder_to_remove: None,
         };
-        if app.service.config.update_on_launch {
+        let config = app.service.config();
+        if config.update_on_launch {
             // check for update on init
             app.check_update();
         } else {
             // check update TTC PriceTable
-            if app.service.config.update_ttc_pricetable {
-                app.ttc_pricetable.set(app.service.update_ttc_pricetable());
+            if config.update_ttc_pricetable {
+                let task = app
+                    .service
+                    .detached(|s| async move { s.update_ttc_pricetable().await });
+                app.ttc_pricetable.set(task);
             }
             // check HarvestMap data
-            if app.service.config.update_hm_data {
-                app.hm_data = Some(app.service.update_hm_data());
+            if config.update_hm_data {
+                app.start_hm_update();
             }
             // pull Git repositories
-            if app.service.config.pull_git_repositories && app.service.git_available {
-                app.git_pull.set(app.service.pull_git_repositories());
+            if config.pull_git_repositories && app.service.git_available {
+                let task = app
+                    .service
+                    .detached(|s| async move { s.pull_git_repositories().await });
+                app.git_pull.set(task);
             }
             app.get_installed_addons();
         }
@@ -204,7 +225,7 @@ impl EamApp {
 
         self.update
             .poll_recording(&self.service, "Checking for addon updates");
-        if self.update.is_ready() && !self.installed_addons.is_polling() {
+        if self.update.is_ready() && !self.scan.is_polling() {
             self.update.handle();
             info!("Updated addon list.");
             self.get_installed_addons();
@@ -214,95 +235,51 @@ impl EamApp {
         if self.ttc_pricetable.is_ready() {
             info!("Updated TTC PriceTable.");
             if let Some(update) = self.ttc_pricetable.value.take() {
-                self.service.config.apply_ttc_update(update);
+                self.service
+                    .update_config(|config| config.apply_ttc_update(update));
                 self.service.save_config();
             }
             self.ttc_pricetable.handle();
         }
 
         if let Some(mut hm_data) = self.hm_data.take() {
-            match hm_data.poll_state() {
-                ImmediateValueState::Updating => {
-                    self.hm_data = Some(hm_data);
-                }
-                ImmediateValueState::Success(update) => {
+            hm_data.poll_recording(&self.service, "Updating HarvestMap data");
+            if hm_data.is_ready() {
+                hm_data.handle();
+                if let Some(update) = hm_data.value.take() {
                     info!("Updated HarvestMap data.");
-                    self.service.config.apply_hm_update(update.clone());
+                    self.service
+                        .update_config(|config| config.apply_hm_update(update));
                     self.service.save_config();
                 }
-                ImmediateValueState::Error(e) => {
-                    self.service.record_error("Updating HarvestMap data", &**e);
-                }
-                ImmediateValueState::Empty => {}
+            } else if hm_data.is_polling() {
+                self.hm_data = Some(hm_data);
             }
         }
 
         self.git_pull
             .poll_recording(&self.service, "Pulling Git repositories");
-        if self.git_pull.is_ready() && !self.installed_addons.is_polling() {
+        if self.git_pull.is_ready() && !self.scan.is_polling() {
             self.git_pull.handle();
             info!("Finished pulling Git repositories.");
             self.get_installed_addons();
         }
 
         if self.update_one.is_empty() {
-            self.installed_addons
-                .poll_recording(&self.service, "Loading installed addons");
+            self.scan.poll_recording(&self.service, "Scanning addons");
         }
 
-        // Poll local and git addon scans
-        self.scan_local
-            .poll_recording(&self.service, "Scanning local addons");
-        self.scan_git
-            .poll_recording(&self.service, "Scanning Git addons");
-
-        // Check for changes across all three sources before handling any of them.
-        // `is_ready()` returns true only for unhandled new data.
-        let esoui_changed = self.installed_addons.is_ready();
-        let local_changed = self.scan_local.is_ready();
-        let git_changed = self.scan_git.is_ready();
-        let any_changed = esoui_changed || local_changed || git_changed;
-
-        // Handle ESOUI-specific logic when data is fresh
-        if esoui_changed {
-            self.installed_addons.handle();
+        if self.scan.is_ready() {
+            self.scan.handle();
+            self.initial_scan_done = true;
             // check missing dependencies
             self.check_missing_deps();
-            // force sort as addons list may have updated
-            let installed = self.installed_addons.value.as_ref().unwrap();
+            let scan = self.scan.value.as_ref().unwrap();
             self.settings
-                .set_installed_ids(installed.iter().map(|a| a.id).collect());
+                .set_installed_ids(scan.esoui.iter().map(|a| a.id).collect());
 
-            // Scan for local and git addons after ESOUI data is loaded.
-            // This ensures installed_addon table is populated so the local scan
-            // can correctly skip directories managed by ESOUI and avoid duplicates.
-            // Only trigger if a scan isn't already in progress to avoid concurrent
-            // upserts racing on the read-then-insert pattern.
-            if !self.scan_local.is_polling() {
-                self.scan_local.set(self.service.scan_local_addons());
-            }
-            if !self.scan_git.is_polling() {
-                self.scan_git.set(self.service.scan_git_addons());
-            }
-        }
-
-        // Handle scan results so is_ready() returns false on next cycle
-        if local_changed {
-            self.scan_local.handle();
-        }
-        if git_changed {
-            self.scan_git.handle();
-        }
-
-        // Populate unified view when data has actually changed and all sources are ready
-        if any_changed
-            && let (Some(esoui), Some(local), Some(git)) = (
-                &self.installed_addons.value,
-                &self.scan_local.value,
-                &self.scan_git.value,
-            )
-        {
-            let local_rows: Vec<InstalledAddonRow> = local
+            let local_rows: Vec<InstalledAddonRow> = scan
+                .local
                 .iter()
                 .map(|a| InstalledAddonRow {
                     id: a.id,
@@ -322,7 +299,8 @@ impl EamApp {
                 })
                 .collect();
 
-            let git_rows: Vec<InstalledAddonRow> = git
+            let git_rows: Vec<InstalledAddonRow> = scan
+                .git
                 .iter()
                 .map(|a| InstalledAddonRow {
                     id: a.id,
@@ -333,6 +311,7 @@ impl EamApp {
                     category_icon: None,
                     source: InstalledAddonSource::Git {
                         git_addon_id: a.id,
+                        repo_id: a.repo_id,
                         url: a.repo_url.clone(),
                     },
                     esoui_match_id: None,
@@ -343,27 +322,25 @@ impl EamApp {
                 })
                 .collect();
 
-            self.installed_view =
-                Installed::new().set_addons(esoui.to_owned(), local_rows, git_rows);
+            self.installed_view
+                .set_addons(scan.esoui.clone(), local_rows, git_rows);
         }
 
         self.missing_deps
             .poll_recording(&self.service, "Checking missing dependencies");
         if self.missing_deps.is_ready() {
-            // Guard: if installed_addons was refreshed concurrently (e.g. after an
-            // update or git pull), its value may be None until the new fetch
+            // Guard: if the scan was refreshed concurrently (e.g. after an
+            // update or git pull), its value may be None until the new scan
             // completes. In that case, defer processing until it's ready again.
-            if self.installed_addons.value.is_none() {
+            if self.scan.value.is_none() {
                 self.missing_deps.unhandle();
             } else {
                 self.missing_deps.handle();
                 let deps = self.missing_deps.value.as_ref().unwrap().to_owned();
                 let has_missing = !deps.is_empty();
+                let installed = &self.scan.value.as_ref().unwrap().esoui;
                 self.missing_dep.set_addons(
-                    self.installed_addons
-                        .value
-                        .as_ref()
-                        .unwrap()
+                    installed
                         .iter()
                         .map(|x| (x.id, x.name.to_string()))
                         .collect(),
@@ -431,6 +408,63 @@ impl EamApp {
         if addons_changed {
             self.handle_addons_changed();
         }
+
+        // Poll addon folder list
+        if self.addon_folders.value.is_none() && !self.addon_folders.is_polling() {
+            self.addon_folders.set(
+                self.service
+                    .detached(|s| async move { s.get_addon_folders().await }),
+            );
+        }
+        self.addon_folders
+            .poll_recording(&self.service, "Loading addon folders");
+        if self.addon_folders.is_ready() {
+            self.addon_folders.handle();
+        }
+
+        // Poll set default folder
+        self.set_default_folder
+            .poll_recording(&self.service, "Setting default addon folder");
+        if self.set_default_folder.is_ready() {
+            self.set_default_folder.handle();
+            self.handle_folder_operation_result();
+        }
+
+        // Poll remove folder
+        self.remove_folder
+            .poll_recording(&self.service, "Removing addon folder");
+        if self.remove_folder.is_ready() {
+            self.remove_folder.handle();
+            // Drop a stale config reference to the removed folder so the
+            // default takes over immediately.
+            if let Some(id) = self.folder_to_remove.take()
+                && self.service.config().active_addon_folder_id == Some(id)
+            {
+                self.service
+                    .update_config(|config| config.active_addon_folder_id = None);
+                self.service.save_config();
+            }
+            self.handle_folder_operation_result();
+        }
+    }
+
+    /// Whether any background promise is still in flight. While true the UI
+    /// schedules periodic repaints so results are polled without user input.
+    fn has_pending_work(&self) -> bool {
+        self.remove.is_polling()
+            || self.update.is_polling()
+            || self.ttc_pricetable.is_polling()
+            || self.git_pull.is_polling()
+            || self.scan.is_polling()
+            || self.missing_deps.is_polling()
+            || self.install_missing_deps.is_polling()
+            || self.addon_folders.is_polling()
+            || self.settings.has_pending_work()
+            || self.set_default_folder.is_polling()
+            || self.remove_folder.is_polling()
+            || self.hm_data.is_some()
+            || self.update_one.values().any(|p| p.is_polling())
+            || self.install_one.values().any(|p| p.is_polling())
     }
 
     // region: View Management
@@ -441,8 +475,11 @@ impl EamApp {
                 self.details.set_addon(esoui_id, &mut self.service);
             }
             InstalledAddonSource::Local { local_addon_id } => {
-                if let Some(ref local_scan) = self.scan_local.value
-                    && let Some(result) = local_scan.iter().find(|a| a.id == local_addon_id)
+                if let Some(result) = self
+                    .scan
+                    .value
+                    .as_ref()
+                    .and_then(|scan| scan.local.iter().find(|a| a.id == local_addon_id))
                 {
                     self.details
                         .set_manifest_addon(ManifestAddonDetails::from(result), &mut self.service);
@@ -455,8 +492,11 @@ impl EamApp {
                 self.details.set_addon(addon_id, &mut self.service);
             }
             InstalledAddonSource::Git { git_addon_id, .. } => {
-                if let Some(ref git_scan) = self.scan_git.value
-                    && let Some(result) = git_scan.iter().find(|a| a.id == git_addon_id)
+                if let Some(result) = self
+                    .scan
+                    .value
+                    .as_ref()
+                    .and_then(|scan| scan.git.iter().find(|a| a.id == git_addon_id))
                 {
                     self.details
                         .set_manifest_addon(ManifestAddonDetails::from(result), &mut self.service);
@@ -476,7 +516,6 @@ impl EamApp {
 
     fn change_view(&mut self, view: ViewOpt) {
         self.view_stack.push(self.view);
-        self.prev_view = self.view;
         self.view = view;
     }
 
@@ -496,70 +535,118 @@ impl EamApp {
     // region: AddOn Management
 
     fn handle_addons_changed(&mut self) {
-        // update installed addons
+        // Rescanning covers ESOUI, local and Git sources in one pass.
         self.get_installed_addons();
-        // re-scan local and git addons
-        self.scan_local.set(self.service.scan_local_addons());
-        self.scan_git.set(self.service.scan_git_addons());
         // update views
         self.search.reset(&mut self.service);
         self.details.reset(&mut self.service);
         self.author_view.reset(&mut self.service);
     }
 
+    /// Refresh addon folder list and trigger addon change handling.
+    /// Called after folder operations (add/set-default/remove) complete.
+    fn handle_folder_operation_result(&mut self) {
+        self.addon_folders.set(
+            self.service
+                .detached(|s| async move { s.get_addon_folders().await }),
+        );
+        self.handle_addons_changed();
+    }
+
     fn remove_addon(&mut self, addon_id: i64) {
         let mut promise = PromisedValue::<()>::default();
-        promise.set(self.service.remove(addon_id));
+        promise.set(
+            self.service
+                .detached(|s| async move { s.remove(addon_id).await }),
+        );
         self.remove = promise;
     }
 
     fn update_addon(&mut self, addon_id: i64) {
         let mut promise = PromisedValue::<()>::default();
-        promise.set(self.service.install(addon_id, true));
+        promise.set(
+            self.service
+                .detached(|s| async move { s.install(addon_id, true).await }),
+        );
         self.update_one.insert(addon_id, promise);
     }
 
     fn install_addon(&mut self, addon_id: i64) {
         let mut promise = PromisedValue::<()>::default();
-        promise.set(self.service.install(addon_id, false));
+        promise.set(
+            self.service
+                .detached(|s| async move { s.install(addon_id, false).await }),
+        );
         self.install_one.insert(addon_id, promise);
     }
 
     /// Check for updates but do not upgrade any addons
     fn check_update(&mut self) {
         info!("Checking for updates");
-        self.update.set(self.service.update(false));
+        self.update
+            .set(self.service.detached(|s| async move { s.update().await }));
+        let config = self.service.config();
         // check update TTC PriceTable
-        if self.service.config.update_ttc_pricetable {
-            self.ttc_pricetable
-                .set(self.service.update_ttc_pricetable());
+        if config.update_ttc_pricetable {
+            self.ttc_pricetable.set(
+                self.service
+                    .detached(|s| async move { s.update_ttc_pricetable().await }),
+            );
         }
         // check HarvestMap data
-        if self.service.config.update_hm_data {
-            self.hm_data = Some(self.service.update_hm_data());
+        if config.update_hm_data {
+            self.start_hm_update();
         }
         // pull Git repositories
-        if self.service.config.pull_git_repositories
-            && self.service.git_available
-            && !self.git_pull.is_polling()
+        if config.pull_git_repositories && self.service.git_available && !self.git_pull.is_polling()
         {
-            self.git_pull.set(self.service.pull_git_repositories());
+            self.git_pull.set(
+                self.service
+                    .detached(|s| async move { s.pull_git_repositories().await }),
+            );
         }
     }
 
     fn get_installed_addons(&mut self) {
-        if self.installed_addons.is_polling() {
+        if self.scan.is_polling() {
             return;
         }
-        info!("Getting installed addons");
-        self.installed_addons
-            .set(self.service.get_installed_addons());
+        info!("Scanning addons");
+        self.scan.set(
+            self.service
+                .detached(|s| async move { s.scan_addons().await }),
+        );
+    }
+
+    fn start_hm_update(&mut self) {
+        let mut promise = PromisedValue::default();
+        promise.set(
+            self.service
+                .detached(|s| async move { s.update_hm_data().await }),
+        );
+        self.hm_data = Some(promise);
+    }
+
+    /// Run a fallible background operation and record any error on the service.
+    fn spawn_logged<F, T>(&self, context: &'static str, future: F)
+    where
+        F: std::future::Future<Output = eso_addons_core::error::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let service = self.service.clone();
+        tokio::spawn(async move {
+            if let Err(error) = future.await {
+                service.record_error(context, error);
+            }
+        });
     }
 
     /// Check for missing dependencies
     fn check_missing_deps(&mut self) {
-        self.missing_deps
-            .set(self.service.get_missing_dependency_options());
+        self.missing_deps.set(
+            self.service
+                .detached(|s| async move { s.get_missing_dependency_options().await }),
+        );
     }
 
     // endregion
@@ -578,6 +665,12 @@ impl eframe::App for EamApp {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
 
+        // Wake the UI at least once a second while background work is in
+        // flight; promise completions cannot wake egui by themselves.
+        if self.has_pending_work() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
         if self.smoke_test {
             if !self.smoke_reported {
                 use std::io::Write;
@@ -585,8 +678,11 @@ impl eframe::App for EamApp {
                 let _ = io::stdout().flush();
                 self.smoke_reported = true;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+            // Use direct exit to avoid dpi crate assertion failure during winit
+            // shutdown on headless/software-rendering environments (llvmpipe).
+            // The display connection is already gone by the time the close
+            // event triggers cleanup, causing a NaN scale_factor assertion.
+            std::process::exit(0);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -599,12 +695,9 @@ impl eframe::App for EamApp {
 
         self.poll();
 
-        // if we are loading addons, show spinner and that's it
-        if self.update.is_polling()
-            || self.installed_addons.is_polling()
-            || self.scan_local.is_polling()
-            || self.scan_git.is_polling()
-        {
+        // Only the very first scan blocks the window; later scans run in the
+        // background with progress shown in the sidebar.
+        if self.scan.is_polling() && !self.initial_scan_done {
             egui::CentralPanel::default().show(ui, |ui| {
                 // ui.vertical_centered_justified(|ui| {
                 ui.centered_and_justified(|ui| {
@@ -616,7 +709,7 @@ impl eframe::App for EamApp {
         }
 
         // check if need onboarding
-        if self.service.config.onboard {
+        if self.service.config().onboard {
             egui::CentralPanel::default().show(ui, |ui| {
                 self.onboard.ui(ctx, ui, &mut self.service);
             });
@@ -631,6 +724,103 @@ impl eframe::App for EamApp {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                     ui.add_space(5.0);
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+
+                    // Addon folder selector
+                    if let Some(folders) = self.addon_folders.value.as_ref()
+                        && !folders.is_empty()
+                    {
+                        ui.add_space(5.0);
+
+                        // Resolve the active folder: config override when it
+                        // still exists, otherwise the DB default.
+                        let default_folder = folders.iter().find(|f| f.is_default == 1);
+                        let active = self
+                            .service
+                            .config()
+                            .active_addon_folder_id
+                            .and_then(|id| folders.iter().find(|f| f.id == id))
+                            .or(default_folder);
+
+                        // Applied after the folder borrow ends, since
+                        // handle_addons_changed needs &mut self.
+                        let mut pending_active: Option<(i64, String)> = None;
+
+                        if let Some(current) = active {
+                            let display_label = if current.is_default == 1 {
+                                format!("{} (Default)", current.label)
+                            } else {
+                                current.label.clone()
+                            };
+
+                            let mut clicked_folder_id: Option<i64> = None;
+                            egui::ComboBox::from_id_salt("addon_folder_combo")
+                                .selected_text(display_label)
+                                .show_ui(ui, |ui| {
+                                    for folder in folders {
+                                        let folder_label = if folder.is_default == 1 {
+                                            format!("{} (Default)", folder.label)
+                                        } else {
+                                            folder.label.clone()
+                                        };
+                                        let is_active = folder.id == current.id;
+                                        let mut dummy = is_active;
+                                        if ui
+                                            .selectable_value(&mut dummy, is_active, folder_label)
+                                            .clicked()
+                                        {
+                                            clicked_folder_id = Some(folder.id);
+                                        }
+                                    }
+                                });
+
+                            // Switch the active folder for this session.
+                            if let Some(clicked_id) = clicked_folder_id
+                                && let Some(folder) = folders.iter().find(|f| f.id == clicked_id)
+                            {
+                                pending_active = Some((clicked_id, folder.path.clone()));
+                            }
+
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                // Promote to default (only for non-default folders)
+                                if current.is_default != 1
+                                    && ui
+                                        .small_button(RichText::new("☆ Set Default").small())
+                                        .clicked()
+                                {
+                                    let current_id = current.id;
+                                    self.set_default_folder.set(
+                                        self.service.detached(|s| async move {
+                                            s.set_default_addon_folder(current_id).await
+                                        }),
+                                    );
+                                }
+
+                                // Remove folder (only for non-default folders)
+                                if current.is_default != 1
+                                    && ui
+                                        .small_button(RichText::new("🗑 Remove Folder").small())
+                                        .clicked()
+                                {
+                                    let current_id = current.id;
+                                    self.folder_to_remove = Some(current_id);
+                                    self.remove_folder
+                                        .set(self.service.detached(|s| async move {
+                                            s.remove_addon_folder(current_id).await
+                                        }));
+                                }
+                            });
+                        }
+
+                        if let Some((id, path)) = pending_active {
+                            self.service
+                                .set_cached_active_dir(Some(PathBuf::from(path)));
+                            self.service.set_active_addon_folder(id);
+                            self.handle_addons_changed();
+                        }
+                    }
+
+                    ui.separator();
 
                     ui.selectable_value(
                         &mut self.view,
@@ -660,7 +850,7 @@ impl eframe::App for EamApp {
                         ViewOpt::Settings,
                         RichText::new("⛭ Settings").heading(),
                     );
-                    let error_count = self.service.errors().len();
+                    let error_count = self.service.error_count();
                     if error_count > 0 {
                         ui.selectable_value(
                             &mut self.view,
@@ -700,16 +890,10 @@ impl eframe::App for EamApp {
                             ui.label("Pulling Git repositories");
                         });
                     }
-                    if self.scan_local.is_polling() {
+                    if self.scan.is_polling() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Scanning local addons");
-                        });
-                    }
-                    if self.scan_git.is_polling() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Scanning Git addons");
+                            ui.label("Scanning addons");
                         });
                     }
                     let installing_count =
@@ -732,7 +916,7 @@ impl eframe::App for EamApp {
             });
         egui::CentralPanel::default().show(ui, |ui| {
             // check if need onboarding
-            if self.service.config.onboard {
+            if self.service.config().onboard {
                 self.onboard.ui(ctx, ui, &mut self.service);
                 return;
             }
@@ -771,10 +955,11 @@ impl eframe::App for EamApp {
                     self.close_view();
                 }
                 AddonResponseType::InstallMissingDeps => {
-                    self.install_missing_deps.set(
-                        self.service
-                            .install_missing_dependencies(response.missing_deps),
-                    );
+                    let missing_deps = response.missing_deps;
+                    self.install_missing_deps
+                        .set(self.service.detached(|s| async move {
+                            s.install_missing_dependencies(missing_deps).await
+                        }));
                     // this should only return from missing dep view, close it
                     self.close_view();
                 }
@@ -785,6 +970,12 @@ impl eframe::App for EamApp {
                     for addon_id in response.addon_ids {
                         self.update_addon(addon_id);
                     }
+                    if !response.git_repo_ids.is_empty() && !self.git_pull.is_polling() {
+                        self.git_pull.set(
+                            self.service
+                                .detached(|s| async move { s.pull_git_repositories().await }),
+                        );
+                    }
                 }
                 AddonResponseType::Install => {
                     self.install_addon(response.addon_id);
@@ -793,24 +984,48 @@ impl eframe::App for EamApp {
                     self.remove_addon(response.addon_id);
                 }
                 AddonResponseType::RemoveLocal => {
-                    self.service.uninstall_local_addon(response.local_addon_id);
+                    let id = response.local_addon_id;
+                    self.spawn_logged(
+                        "Removing local addon",
+                        self.service
+                            .detached(|s| async move { s.uninstall_local_addon(id).await }),
+                    );
                     self.handle_addons_changed();
                 }
                 AddonResponseType::RemoveGitAddon => {
-                    self.service.uninstall_git_addon(response.git_addon_id);
+                    let id = response.git_addon_id;
+                    self.spawn_logged(
+                        "Removing Git addon",
+                        self.service
+                            .detached(|s| async move { s.uninstall_git_addon(id).await }),
+                    );
                     self.handle_addons_changed();
                 }
                 AddonResponseType::PullGitRepo => {
-                    self.service.pull_git_repo(response.git_repo_id);
+                    let id = response.git_repo_id;
+                    self.spawn_logged(
+                        "Pulling Git repository",
+                        self.service
+                            .detached(|s| async move { s.pull_git_repo(id).await }),
+                    );
                     self.handle_addons_changed();
                 }
                 AddonResponseType::PromoteLocalToEsoui => {
-                    self.service
-                        .promote_local_to_esoui(response.local_addon_id, response.addon_id);
+                    let local_id = response.local_addon_id;
+                    let esoui_id = response.addon_id;
+                    self.spawn_logged(
+                        "Linking local addon to ESOUI",
+                        self.service.detached(|s| async move {
+                            s.promote_local_to_esoui(local_id, esoui_id).await
+                        }),
+                    );
                     self.handle_addons_changed();
                 }
                 AddonResponseType::AddonsChanged => {
                     self.handle_addons_changed();
+                }
+                AddonResponseType::FoldersChanged => {
+                    self.handle_folder_operation_result();
                 }
                 AddonResponseType::None => {}
             }

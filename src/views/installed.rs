@@ -1,15 +1,14 @@
-use tracing::log::info;
-
 use eframe::egui::{self, Layout, RichText, TextWrapMode};
 use eso_addons_core::service::AddonService;
 use eso_addons_core::service::result::AddonShowDetails;
 use strum::IntoEnumIterator;
+use tracing::log::info;
 
 use super::{
     View,
     ui_helpers::{
         AddonResponse, AddonResponseType, InstalledAddonRow, InstalledAddonSource,
-        InstalledAddonTable, InstalledSort,
+        InstalledAddonTable, InstalledSort, sort_installed_addons,
     },
 };
 
@@ -62,6 +61,17 @@ impl std::fmt::Display for SourceFilter {
     }
 }
 
+/// Inputs that invalidate the derived row lists.
+type DerivedKey = (String, SourceFilter, InstalledSort, bool);
+
+/// Row indices (into `Installed::addons`) for each rendered table.
+#[derive(Default)]
+struct DerivedRows {
+    all: Vec<usize>,
+    libraries: Vec<usize>,
+    regular: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct Installed {
     // -- Unified addon list --
@@ -74,6 +84,10 @@ pub struct Installed {
 
     // -- Source filter --
     source_filter: SourceFilter,
+
+    // -- Derived state, rebuilt only when an input changes --
+    derived: DerivedRows,
+    derived_key: Option<DerivedKey>,
 }
 
 impl Installed {
@@ -86,31 +100,28 @@ impl Installed {
             ascending: InstalledSort::Name.default_ascending(),
             prev_ascending: InstalledSort::Name.default_ascending(),
             source_filter: SourceFilter::All,
+            derived: DerivedRows::default(),
+            derived_key: None,
         }
     }
 
-    /// Set addons from all three sources.
+    /// Set addons from all three sources, preserving the user's current
+    /// filter, source selection and sort order.
     pub fn set_addons(
-        mut self,
+        &mut self,
         esoui: Vec<AddonShowDetails>,
         local: Vec<InstalledAddonRow>,
         git: Vec<InstalledAddonRow>,
-    ) -> Self {
+    ) {
         let mut all: Vec<InstalledAddonRow> = esoui.into_iter().map(Into::into).collect();
         all.extend(local);
         all.extend(git);
 
         self.addons = all;
-        self.sort_addons();
-        self
+        self.derived_key = None;
     }
 
     // -- Sort/filter helpers --
-
-    fn sort_addons(&mut self) {
-        info!("Sorting installed addons");
-        super::ui_helpers::sort_installed_addons(&mut self.addons, self.sort, self.ascending);
-    }
 
     fn get_updateable_count(&self) -> usize {
         self.addons.iter().filter(|x| x.is_upgradable).count()
@@ -134,11 +145,55 @@ impl Installed {
                     return None;
                 }
                 match &a.source {
-                    InstalledAddonSource::Git { git_addon_id, .. } => Some(*git_addon_id),
+                    InstalledAddonSource::Git { repo_id, .. } => Some(*repo_id),
                     _ => None,
                 }
             })
             .collect()
+    }
+
+    /// Keep the ascending flag in sync with the active sort column after a
+    /// header click.
+    fn sync_sort(&mut self) {
+        if self.prev_sort != self.sort {
+            self.ascending = self.sort.default_ascending();
+        }
+        self.prev_sort = self.sort;
+        self.prev_ascending = self.ascending;
+    }
+
+    /// Recompute sorted/filtered row indices only when an input changed.
+    fn ensure_derived(&mut self) {
+        let key = (
+            self.filter.clone(),
+            self.source_filter,
+            self.sort,
+            self.ascending,
+        );
+        if self.derived_key.as_ref() == Some(&key) {
+            return;
+        }
+        info!("Sorting installed addons");
+        sort_installed_addons(&mut self.addons, self.sort, self.ascending);
+
+        let needle = self.filter.to_lowercase();
+        let mut derived = DerivedRows::default();
+        for (index, addon) in self.addons.iter().enumerate() {
+            if !self.source_filter.matches(&addon.source) {
+                continue;
+            }
+            if !needle.is_empty() && !addon.name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            derived.all.push(index);
+            if addon.category == LIBRARY_CATEGORY {
+                derived.libraries.push(index);
+            } else {
+                derived.regular.push(index);
+            }
+        }
+        self.derived = derived;
+        self.derived_key = Some(key);
     }
 }
 
@@ -147,7 +202,7 @@ impl View for Installed {
         &mut self,
         _ctx: &egui::Context,
         ui: &mut egui::Ui,
-        _service: &mut AddonService,
+        service: &mut AddonService,
     ) -> AddonResponse {
         let mut response = AddonResponse::default();
 
@@ -162,10 +217,22 @@ impl View for Installed {
         }
 
         // Top panel: title and actions
+        // Compute folder breadcrumb outside egui render closure to avoid
+        // block_in_place interfering with layout.
+        let folder_breadcrumb = {
+            let active_dir = service.get_active_addon_dir_sync();
+            active_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| format!("📁 {n}"))
+        };
         egui::Panel::top("installed_top").show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Installed - {total} addons")).heading());
+                if let Some(breadcrumb) = &folder_breadcrumb {
+                    ui.label(RichText::new(breadcrumb).small().weak());
+                }
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     let updateable_count = self.get_updateable_count();
                     if updateable_count > 0
@@ -174,7 +241,7 @@ impl View for Installed {
                         let update_ids = self.get_upgradable_esoui_ids();
                         response.response_type = AddonResponseType::UpdateMultiple;
                         response.addon_ids = update_ids;
-                        let _git_repo_ids = self.get_upgradable_git_repo_ids();
+                        response.git_repo_ids = self.get_upgradable_git_repo_ids();
                     }
                     if ui
                         .button(RichText::new("🔄 Check for Updates").heading())
@@ -193,142 +260,116 @@ impl View for Installed {
             return response;
         }
 
-        // Content panel
+        self.sync_sort();
+        self.ensure_derived();
+
         egui::CentralPanel::default().show(ui, |ui| {
-            response = render_installed_content(
-                ui,
-                &mut self.addons,
-                &mut self.filter,
-                &mut self.sort,
-                &mut self.prev_sort,
-                &mut self.ascending,
-                &mut self.prev_ascending,
-                &mut self.source_filter,
-            );
+            response = self.render_content(ui);
         });
 
         response
     }
 }
 
-/// Render the unified installed addons content.
-#[allow(clippy::too_many_arguments)]
-fn render_installed_content(
-    ui: &mut egui::Ui,
-    addons: &mut [InstalledAddonRow],
-    filter: &mut String,
-    sort: &mut InstalledSort,
-    prev_sort: &mut InstalledSort,
-    ascending: &mut bool,
-    prev_ascending: &mut bool,
-    source_filter: &mut SourceFilter,
-) -> AddonResponse {
-    let mut response = AddonResponse::default();
+impl Installed {
+    /// Render the unified installed addons content.
+    fn render_content(&mut self, ui: &mut egui::Ui) -> AddonResponse {
+        let mut response = AddonResponse::default();
 
-    if addons.is_empty() {
-        ui.centered_and_justified(|ui| {
-            ui.label(RichText::new("No addons installed.").weak());
-        });
-        return response;
-    }
-
-    // Handle sort changes (may have been triggered by header clicks last frame)
-    let sort_changed = *prev_sort != *sort || *prev_ascending != *ascending;
-    if *prev_sort != *sort {
-        *ascending = sort.default_ascending();
-    }
-    if sort_changed {
-        super::ui_helpers::sort_installed_addons(addons, *sort, *ascending);
-    }
-    *prev_sort = *sort;
-    *prev_ascending = *ascending;
-
-    // Sort, source filter, and text filter
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("installed_sort")
-            .selected_text(format!("Sort: {}", sort.to_string().to_uppercase()))
-            .show_ui(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                ui.set_min_width(60.0);
-                for s in InstalledSort::iter() {
-                    ui.selectable_value(sort, s, s.to_string());
-                }
+        if self.addons.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No addons installed.").weak());
             });
-        egui::ComboBox::from_id_salt("installed_source")
-            .selected_text(format!(
-                "Source: {}",
-                source_filter.to_string().to_uppercase()
-            ))
-            .show_ui(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                ui.set_min_width(60.0);
-                for sf in SourceFilter::iter() {
-                    let count = addons.iter().filter(|a| sf.matches(&a.source)).count();
-                    let label = format!("{} ({})", sf.label(), count);
-                    ui.selectable_value(source_filter, sf, label);
-                }
-            });
-        ui.add(egui::TextEdit::singleline(filter).hint_text("Search installed addons ..."));
-        if ui.button("🗙").clicked() {
-            filter.clear();
+            return response;
         }
-    });
-    ui.add_space(3.0);
 
-    // Apply source filter and text filter
-    let filter_lower = filter.to_lowercase();
-    let matched: Vec<&InstalledAddonRow> = addons
-        .iter()
-        .filter(|a| {
-            source_filter.matches(&a.source)
-                && a.name.to_lowercase().contains(filter_lower.as_str())
-        })
-        .collect();
-
-    if matched.is_empty() {
-        ui.centered_and_justified(|ui| {
-            ui.label(RichText::new("No matching addons.").weak());
-        });
-        return response;
-    }
-
-    // Split libraries and regular addons for display
-    if filter_lower.is_empty() {
-        let (libraries, regular): (Vec<&InstalledAddonRow>, Vec<&InstalledAddonRow>) = matched
-            .into_iter()
-            .partition(|a| a.category == LIBRARY_CATEGORY);
-
-        // Render libraries in a separate bottom panel to avoid widget ID conflicts
-        if !libraries.is_empty() {
-            let lib_addons: Vec<InstalledAddonRow> =
-                libraries.iter().map(|a| (*a).clone()).collect();
-            egui::Panel::bottom("installed_libraries")
-                .resizable(true)
-                .default_size(200.0)
-                .show(ui, |ui| {
-                    ui.add_space(5.0);
-                    ui.heading(format!("Libraries - {} addons", libraries.len()));
-                    ui.add_space(5.0);
-                    let lib_response =
-                        InstalledAddonTable::new(&lib_addons).ui(ui, sort, ascending);
-                    if lib_response.response_type != AddonResponseType::default() {
-                        response = lib_response;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("installed_sort")
+                .selected_text(format!("Sort: {}", self.sort.to_string().to_uppercase()))
+                .show_ui(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                    ui.set_min_width(60.0);
+                    for s in InstalledSort::iter() {
+                        ui.selectable_value(&mut self.sort, s, s.to_string());
                     }
                 });
+            egui::ComboBox::from_id_salt("installed_source")
+                .selected_text(format!(
+                    "Source: {}",
+                    self.source_filter.to_string().to_uppercase()
+                ))
+                .show_ui(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                    ui.set_min_width(60.0);
+                    for sf in SourceFilter::iter() {
+                        let count = self.addons.iter().filter(|a| sf.matches(&a.source)).count();
+                        let label = format!("{} ({})", sf.label(), count);
+                        ui.selectable_value(&mut self.source_filter, sf, label);
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Search installed addons ..."),
+            );
+            if ui.button("🗙").clicked() {
+                self.filter.clear();
+            }
+        });
+        ui.add_space(3.0);
+
+        // The filter/source may have changed this frame.
+        self.ensure_derived();
+
+        if self.derived.all.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No matching addons.").weak());
+            });
+            return response;
         }
 
-        let reg_addons: Vec<InstalledAddonRow> = regular.iter().map(|a| (*a).clone()).collect();
-        let table_response = InstalledAddonTable::new(&reg_addons).ui(ui, sort, ascending);
-        if table_response.response_type != AddonResponseType::default() {
-            response = table_response;
+        if self.filter.is_empty() {
+            // Render libraries in a separate bottom panel to avoid widget ID conflicts.
+            if !self.derived.libraries.is_empty() {
+                egui::Panel::bottom("installed_libraries")
+                    .resizable(true)
+                    .default_size(200.0)
+                    .show(ui, |ui| {
+                        ui.add_space(5.0);
+                        ui.heading(format!(
+                            "Libraries - {} addons",
+                            self.derived.libraries.len()
+                        ));
+                        ui.add_space(5.0);
+                        let lib_response = InstalledAddonTable::new(
+                            &self.addons,
+                            &self.derived.libraries,
+                        )
+                        .ui(ui, &mut self.sort, &mut self.ascending);
+                        if lib_response.response_type != AddonResponseType::default() {
+                            response = lib_response;
+                        }
+                    });
+            }
+
+            let table_response = InstalledAddonTable::new(&self.addons, &self.derived.regular).ui(
+                ui,
+                &mut self.sort,
+                &mut self.ascending,
+            );
+            if table_response.response_type != AddonResponseType::default() {
+                response = table_response;
+            }
+        } else {
+            let table_response = InstalledAddonTable::new(&self.addons, &self.derived.all).ui(
+                ui,
+                &mut self.sort,
+                &mut self.ascending,
+            );
+            if table_response.response_type != AddonResponseType::default() {
+                response = table_response;
+            }
         }
-    } else {
-        let cloned: Vec<InstalledAddonRow> = matched.iter().map(|a| (*a).clone()).collect();
-        let table_response = InstalledAddonTable::new(&cloned).ui(ui, sort, ascending);
-        if table_response.response_type != AddonResponseType::default() {
-            response = table_response;
-        }
+
+        response
     }
-
-    response
 }

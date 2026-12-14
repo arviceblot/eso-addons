@@ -12,14 +12,16 @@ A cross-platform, unofficial addon manager for The Elder Scrolls Online compatib
 ## Features
 
 - Install, remove, and search addons from [esoui.com](https://www.esoui.com)
+- Manage Live and PTS addon folders side by side
+- Detect and manage manually installed addons and addons checked out from Git repositories
 - Cross-platform support for Linux, macOS, and Windows
 - Specific support for ESO on the Steam Deck through Flathub
 - Automatically detect already installed addons
+- Resolve missing dependencies, with per-folder ignore / satisfied-by overrides
 - Options to auto update Tamriel Trade Centre prices and HarvestMap data
 - Light and dark UI themes
 - No Java!
 - Import managed addons from Minion
-- Suggest installing addons for any missing dependencies
 
 ## Installing
 
@@ -58,7 +60,7 @@ flatpak run com.arviceblot.eso-addon-manager
 ### cargo
 
 ```shell
-cargo run eso-addon-manager
+cargo run -p eso-addon-manager
 ```
 
 ## Legacy

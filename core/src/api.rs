@@ -40,8 +40,9 @@ impl ApiClient {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .gzip(true)
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.116 Safari/537.36")
-            .build().unwrap();
+            .user_agent(concat!("ESO Addon Manager/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap();
         ApiClient {
             endpoint_url: endpoint_url.to_string(),
             client,
@@ -106,6 +107,9 @@ impl ApiClient {
     }
 
     pub async fn get_hm_data(&self, data: String) -> Result<Response> {
+        // The HarvestMap sync service only speaks plain HTTP on this port:
+        // TLS on :8081 fails with "wrong version number", so this cannot be
+        // upgraded to HTTPS without a server-side change.
         let url = "http://harvestmap.binaryvector.net:8081";
         self.client
             .post(url)

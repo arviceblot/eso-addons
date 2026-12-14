@@ -8,7 +8,6 @@ pub struct Style {
     pub strike: bool,
     pub color: Option<Color32>,
     pub size_pt: f32,
-    pub monospace: bool,
 }
 
 impl Default for Style {
@@ -20,7 +19,6 @@ impl Default for Style {
             strike: false,
             color: None,
             size_pt: 14.0,
-            monospace: false,
         }
     }
 }
@@ -45,11 +43,7 @@ impl Style {
         } else {
             Stroke::NONE
         };
-        let font_id = if self.monospace {
-            FontId::monospace(self.size_pt)
-        } else {
-            FontId::proportional(self.size_pt)
-        };
+        let font_id = FontId::proportional(self.size_pt);
         let mut tf = TextFormat {
             font_id,
             color,

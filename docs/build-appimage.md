@@ -21,8 +21,8 @@ pip install ziglang   # or install zig from your package manager
 
 This produces `dist/eso-addon-manager-<version>-x86_64.AppImage` and a matching
 `.zsync`. `<version>` comes from `git describe`; override it, and other settings,
-with environment variables (`VERSION`, `GLIBC_VERSION`, `OUTDIR`, ...) — see the
-top of the script.
+with environment variables (`VERSION`, `GLIBC_VERSION`, `ARCH`) — see the top of
+the script. The output directory is fixed at `dist/`.
 
 ## 3. Run
 
