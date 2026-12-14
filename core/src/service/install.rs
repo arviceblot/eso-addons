@@ -557,8 +557,10 @@ impl AddonService {
         let mut addon_path = self.get_active_addon_dir().await?;
         let addon_name = archive
             .by_index(0)
+            .context(error::AddonDownloadZipReadSnafu { file: 0_usize })?
+            .mangled_name()
             .context(error::AddonDownloadZipReadSnafu { file: 0_usize })?;
-        let addon_name = get_root_dir(&addon_name.mangled_name());
+        let addon_name = get_root_dir(&addon_name);
         addon_path.push(addon_name);
 
         fs_read_addon(&addon_path)
