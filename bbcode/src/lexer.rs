@@ -1,3 +1,7 @@
+/// Upper bound for an opening tag's attribute text. Real BBCode attributes are
+/// short; bounding the scan keeps malformed input from costing O(n) per `[`.
+const MAX_ATTR_LEN: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Token<'a> {
     Text(&'a str),
@@ -109,6 +113,9 @@ fn scan_tag(input: &str, start: usize) -> Option<(Token<'_>, usize)> {
             p += 1;
         }
         while p < bytes.len() {
+            if p - attr_start > MAX_ATTR_LEN {
+                return None;
+            }
             let b = bytes[p];
             if let Some(q) = quote {
                 if b == q {
@@ -223,6 +230,13 @@ mod tests {
     #[test]
     fn newline_breaks_attr() {
         let toks = tokenize("[url=http://x\n]y[/url]");
+        assert!(matches!(toks[0], Token::Text(_)));
+    }
+
+    #[test]
+    fn oversized_attr_is_left_as_text() {
+        let input = format!("[url={}]x", "a".repeat(MAX_ATTR_LEN * 4));
+        let toks = tokenize(&input);
         assert!(matches!(toks[0], Token::Text(_)));
     }
 }

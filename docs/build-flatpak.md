@@ -1,5 +1,9 @@
 # Build flatpak
 
+The Flatpak manifest (`com.arviceblot.eso-addon-manager.json`) is maintained in
+the Flathub submission repository, not here. Put it (and the generated
+`cargo-sources.json`) in the directory you build from.
+
 ## Install flatpak-builder and rust dependencies
 
 ```shell

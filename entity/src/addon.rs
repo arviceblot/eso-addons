@@ -41,7 +41,7 @@ pub enum Relation {
     Category,
     #[sea_orm(has_many = "super::game_compatibility::Entity")]
     GameCompatibility,
-    #[sea_orm(has_one = "super::installed_addon::Entity")]
+    #[sea_orm(has_many = "super::installed_addon::Entity")]
     InstalledAddon,
     #[sea_orm(has_many = "super::manual_dependency::Entity")]
     ManualDependency,

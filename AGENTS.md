@@ -2,25 +2,27 @@
 
 ## Overview
 
-ESO Addon Manager — cross-platform GUI app (egui/eframe) for managing The Elder Scrolls Online addons. SQLite via SeaORM for local storage. Cargo workspace with 7 members, Rust edition 2024 (root, bbcode, bbcode-egui, tools) and 2021 (entity, migration).
+ESO Addon Manager — cross-platform GUI app (egui/eframe) for managing The Elder Scrolls Online addons. SQLite via SeaORM for local storage. Cargo workspace with 7 members.
 
 ## Workspace Layout
 
 | Crate | Role |
 |---|---|
 | Root (`eso-addon-manager`) | Main GUI binary. Entrypoint `src/main.rs`. Views in `src/views/`. |
-| `core` (`eso-addons-core`) | Business logic: API client, addon service, config, DB access. |
+| `core` (`eso-addons-core`) | Business logic: API client, addon service, config, DB access. `service/` is split by concern: `folders`, `scan`, `install`, `dependencies`, `library`, `maintenance`, `minion`, `backup`. |
 | `entity` | **Generated** SeaORM entity structs. Do not edit by hand. |
 | `migration` | SeaORM SQLite migrations. Add new files here for schema changes. |
 | `bbcode` | BBCode tokenizer / parser / AST (library). |
 | `bbcode-egui` | Renders BBCode AST into egui widgets. |
 | `tools` | Dev-only binaries (`scan_corpus`). `publish = false`. |
 
+Editions: the root crate, `bbcode`, `bbcode-egui` and `tools` use Rust 2024; `core`, `entity` and `migration` use 2021.
+
 ## Essential Commands
 
 ```bash
 # Run the app (GUI)
-cargo run eso-addon-manager
+cargo run -p eso-addon-manager
 
 # Full CI-style check (check -> fmt -> clippy -> test)
 ./check.sh
@@ -40,7 +42,7 @@ Run a single package: add `-p <crate>` (e.g. `cargo test -p bbcode`).
 `entity/` contains auto-generated code. After changing a migration or schema:
 
 ```bash
-# Requires DATABASE_URL in .env (see below)
+# Requires DATABASE_URL pointing at a database with the migrations applied
 sea-orm-cli generate entity -o entity/src
 ```
 
@@ -48,13 +50,13 @@ New migrations go in `migration/src/` with the `m<YYYYMMDD>_<HHMMSS>_<name>.rs` 
 
 ## Database
 
-SQLite. `.env` is gitignored and must be created locally. The app loads it via `dotenv` on startup (`src/main.rs`). The only variable needed is `DATABASE_URL`, e.g.:
+SQLite at `<platform config dir>/eso-addons/addons.db` (`~/.config/eso-addons/addons.db` on Linux), created on startup. `DATABASE_URL` is **not** read by the app; it is only used by `sea-orm-cli` when regenerating entities. `.env` is gitignored and may hold it for local tooling, e.g.:
 
 ```
 DATABASE_URL=sqlite://<path-to-your-local-db>/addons.db
 ```
 
-Set it to a writable path for local dev. CI does not depend on a real database; core tests exercise in-memory SQLite.
+CI does not need a database; core tests use in-memory SQLite.
 
 ## Pre-commit Hooks
 
@@ -73,7 +75,7 @@ Requires `cargo-zigbuild` and `ziglang==0.16.0` (installed via `pip3`). Builds w
 ./scripts/smoke-appimage.sh
 ```
 
-The smoke test sets `ESO_ADDONS_SMOKE_TEST=1` so the app renders one frame, prints a marker, then exits cleanly.
+The smoke test sets `ESO_ADDONS_SMOKE_TEST=1` so the app renders one frame, prints a marker, then exits.
 
 ## macOS Releases
 
@@ -85,11 +87,11 @@ Universal binary built by merging `aarch64-apple-darwin` and `x86_64-apple-darwi
 
 ## Test Fixtures
 
-`test-addons/` contains sample ESO addon directories and backup JSON files used by core tests. Do not delete or rename without updating the tests that reference them.
+`test-addons/` is a local, gitignored collection of sample addons for manual testing. The checked-in tests use temporary directories and in-memory SQLite, so don't rely on `test-addons/` in CI.
 
 ## Gotchas
 
 - CI sets `RUSTFLAGS=-D warnings` and `RUSTDOCFLAGS=-D warnings`. Any warning is a CI failure.
 - `entity/` is generated — never hand-edit those files. Regenerate instead.
-- The `.vscode/tasks.json` has stale `npm run dev/build` tasks from a template; ignore them. Use `cargo run eso-addon-manager` instead.
-- The binary name is `eso-addon-manager` (not `eso-addons`). The old name appears in stale VS Code launch configs.
+- The binary name is `eso-addon-manager` (not `eso-addons`).
+- SQLite foreign keys are enabled on every app connection; migrations that rebuild tables must toggle `PRAGMA foreign_keys` themselves (see `migration/src/m20261214_000002_multi_folder_integrity.rs`).

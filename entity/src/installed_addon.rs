@@ -7,6 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub addon_id: i64,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub addon_folder_id: i64,
     pub version: String,
     pub date: String,
 }
@@ -21,11 +23,25 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     Addon,
+    #[sea_orm(
+        belongs_to = "super::addon_folders::Entity",
+        from = "Column::AddonFolderId",
+        to = "super::addon_folders::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    AddonFolders,
 }
 
 impl Related<super::addon::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Addon.def()
+    }
+}
+
+impl Related<super::addon_folders::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AddonFolders.def()
     }
 }
 
