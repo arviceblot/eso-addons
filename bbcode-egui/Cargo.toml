@@ -10,4 +10,4 @@ entities = []
 
 [dependencies]
 bbcode = { path = "../bbcode", version = "0.1" }
-egui = "0.37.0"
+egui = "0.38.0"
